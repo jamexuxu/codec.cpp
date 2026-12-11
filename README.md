@@ -124,13 +124,13 @@ curl http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
 
 How it differs from OpenAI's API:
 
-- `response_format` is required. `wav` and `pcm` are always available.
+- `response_format` defaults to `mp3` if that encoder is built. `wav` and `pcm` are always available.
   `mp3`, `opus`, `aac` and `flac` each need their encoder at build time:
   `-DCODEC_TTS_SERVER_MP3=ON` (libmp3lame), `_OPUS` (libopus + libogg),
   `_AAC` (libfdk-aac) or `_FLAC` (libFLAC). Asking for a format the build
   lacks returns a 400 error.
-- `voice` takes the model's own voice names (`GET /v1/audio/voices` lists
-  them). Leave it out to get the model's default voice; `--override-kv
+- `voice` takes model speaker names, unique custom voice names or custom IDs (`GET /v1/audio/voices` lists
+  them). Use `--default-voice NAME_OR_ID` to select the default; `--override-kv
   <arch>.spk.default=str:NAME` changes the default. Speakers saved with
   `tts-cli --save-speaker` can be served with `--speaker-file FILE.gguf`.
 - Custom voices, as in OpenAI's
@@ -138,14 +138,22 @@ How it differs from OpenAI's API:
   for models that clone (`--ref-audio` in tts-cli). With `--voice-dir DIR`
   the server serves the voices stored there; adding `--allow-voice-create`
   also enables `POST /v1/audio/voices` (multipart `name` + `audio_sample`, a
-  WAV of at most 30 s, plus an optional `ref_text` transcript, which models
+  recording of at most 30 s, plus an optional `ref_text` transcript, which models
   such as Qwen3-TTS and CosyVoice use). It answers
   `{"object": "audio.voice", "id": "voice_...", ...}`, stores the voice as
   `DIR/<id>.gguf`, and requests use it with `"voice": {"id": "voice_..."}`.
-  `GET /v1/audio/voices` lists them under `custom`. `consent` is not checked.
+  `GET /v1/audio/voices` lists them under `custom` and `data`. Names and string IDs also work.
+  `DELETE /v1/audio/voices/{id}` removes a custom voice. The local consent API
+  (`POST/GET /v1/audio/voice_consents`, `GET/POST/DELETE /v1/audio/voice_consents/{id}`)
+  stores recordings and metadata; supplied consent IDs must exist. Use
+  `--require-voice-consent` to require a record for new voices. This is local
+  record management, not a verification of speaker identity or consent phrase.
+  With FFmpeg enabled, uploads also accept MP3, AAC, Ogg, FLAC, MP4 and WebM.
 - `instructions` works only on models with an instruct mode (CosyVoice), and
   is passed through as the model expects it (CosyVoice-300M-Instruct: end it
-  with `<|endofprompt|>`). `speed` must be 1.0.
+  with `<|endofprompt|>`). With `-DCODEC_TTS_SERVER_TEMPO=ON` and FFmpeg
+  development libraries, `speed` supports 0.25–4.0 using streaming pitch-preserving tempo adjustment.
+  MOSS-TTS-Realtime supports reference audio but has no free-form instruct mode.
 - Sampling (an extension): llama-server's request fields (`temperature`,
   `top_k`, `top_p`, `min_p`, `repeat_last_n`, `repeat_penalty`,
   `presence_penalty`, `frequency_penalty`, `dry_*`, `samplers`, `seed`) override

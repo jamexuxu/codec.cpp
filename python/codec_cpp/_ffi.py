@@ -467,6 +467,7 @@ PROTOTYPES: dict[str, tuple[object, list[object]]] = {
     "codec_get_speaker": (c_void_p, [c_void_p, c_char_p]),
     "codec_model_can_speaker_from_audio": (c_bool, [c_void_p]),
     "codec_speaker_from_audio": (_status, [c_void_p, POINTER(codec_audio), POINTER(c_void_p)]),
+    "codec_speaker_from_ref_codes": (_status, [c_void_p, POINTER(c_int32), c_int32, c_int32, POINTER(c_void_p)]),
     "codec_speaker_save": (_status, [c_void_p, c_void_p, c_char_p, c_char_p]),
     "codec_speaker_load": (_status, [c_void_p, c_char_p, c_char_p, POINTER(c_void_p)]),
     "codec_speaker_free": (None, [c_void_p]),

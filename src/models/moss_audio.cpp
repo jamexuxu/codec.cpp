@@ -838,6 +838,25 @@ static enum codec_status codec_moss_encode_wrap(
     return codec_moss_audio_encode(ctx, pcm, out_tokens, out_latent, params);
 }
 
+static bool codec_moss_speaker_validate(
+        const codec_model * model, const codec_speaker * spk, std::string * err) {
+    // MOSS-TTS-Realtime's in-context voice prompt: 16 RVQ codebooks (the
+    // codec has 32; the LM uses the first 16) x n_frames frames.
+    const codec_speaker_slot * rc = spk->slot("ref_codes");
+    if (rc == nullptr || rc->type != GGML_TYPE_I32 || rc->ne[0] != 16 || rc->ne[1] <= 0) {
+        *err = "MOSS-TTS-Realtime speaker needs an I32 [16, T] ref_codes slot";
+        return false;
+    }
+    const auto * v = reinterpret_cast<const int32_t *>(rc->data.data());
+    for (int64_t i = 0; i < rc->nelements(); ++i) {
+        if (v[i] < 0 || v[i] >= model->codebook_size) {
+            *err = "ref_codes token out of range";
+            return false;
+        }
+    }
+    return true;
+}
+
 const struct codec_model_vtable * codec_moss_audio_vtable() {
     static const codec_model_vtable vtable = {
         CODEC_ARCH_MOSS_AUDIO,
@@ -848,6 +867,9 @@ const struct codec_model_vtable * codec_moss_audio_vtable() {
         codec_graph_size_exact,
         codec_moss_encode_wrap,
         codec_moss_decode_wrap,
+        nullptr,
+        codec_moss_speaker_validate,
+        nullptr,
     };
     return &vtable;
 }

@@ -1179,6 +1179,8 @@ bool audio_lm_get_prompt_info(const audio_lm_context * ctx,
                     meta_i32_or(ctx, "codec.lm.compose.prefill_text_len", 12);
                 out->text_pad_id    = meta_i32_or(ctx, "codec.lm.text_pad", 151655);
                 out->audio_pad_code = meta_i32_or(ctx, "codec.lm.audio_pad_token", 1024);
+                out->reference_audio_pad_id =
+                    meta_i32_or(ctx, "codec.lm.reference_audio_pad", 151654);
                 out->bos_code_c0    = meta_i32_or(ctx, "codec.lm.bos_code_c0", 1025);
                 return true;
             }
@@ -1903,6 +1905,62 @@ bool audio_lm_codec_codes(audio_lm_context * ctx, const int32_t * lm_codes, int3
     return true;
 }
 
+bool audio_lm_encode_reference_codes(audio_lm_context * ctx, const float * pcm, int32_t n_samples,
+                                     int32_t sample_rate, int32_t n_q,
+                                     std::vector<int32_t> * codes, int32_t * n_frames) {
+    if (ctx == nullptr || ctx->codec_ctx == nullptr || pcm == nullptr || n_samples <= 0 ||
+        sample_rate <= 0 || n_q <= 0 || codes == nullptr || n_frames == nullptr) {
+        if (ctx) ctx->last_error = "audio_lm_encode_reference_codes: invalid arguments";
+        return false;
+    }
+    codes->clear();
+    *n_frames = 0;
+    if (!codec_model_has_encoder(ctx->model)) {
+        ctx->last_error = "audio_lm_encode_reference_codes: codec has no encoder";
+        return false;
+    }
+    const int32_t target_sr = codec_model_sample_rate(ctx->model);
+    if (target_sr <= 0) {
+        ctx->last_error = "audio_lm_encode_reference_codes: codec has no sample rate";
+        return false;
+    }
+    std::vector<float> mono(pcm, pcm + n_samples);
+    if (sample_rate != target_sr) mono = resample_linear_mono(mono, sample_rate, target_sr);
+
+    codec_audio ref = {};
+    ref.data          = mono.data();
+    ref.n_samples     = (int32_t) mono.size();
+    ref.sample_rate   = target_sr;
+    ref.n_channels    = 1;
+    ref.pcm_type      = CODEC_PCM_TYPE_F32;
+    codec_token_buffer tokens = {};
+    codec_encode_params ep = {};
+    ep.n_threads = 0;  // codec_encode uses the model's thread count
+    ep.n_q       = n_q;
+    const enum codec_status rc = codec_encode(ctx->codec_ctx, &ref, &tokens, ep);
+    if (rc != CODEC_STATUS_SUCCESS) {
+        const char * raw = codec_get_last_error(ctx->codec_ctx);
+        ctx->last_error = std::string("audio_lm_encode_reference_codes: codec_encode failed (") +
+                          (raw && *raw ? raw : "?") + ")";
+        return false;
+    }
+    if (tokens.n_q < n_q || tokens.n_frames <= 0) {
+        ctx->last_error = "audio_lm_encode_reference_codes: codec produced fewer quantizers than requested";
+        codec_token_buffer_free(&tokens);
+        return false;
+    }
+    codes->resize((size_t) n_q * (size_t) tokens.n_frames);
+    for (int32_t f = 0; f < tokens.n_frames; ++f) {
+        for (int32_t q = 0; q < n_q; ++q) {
+            (*codes)[(size_t) f * (size_t) n_q + (size_t) q] =
+                tokens.data[(size_t) f * (size_t) tokens.n_q + (size_t) q];
+        }
+    }
+    *n_frames = tokens.n_frames;
+    codec_token_buffer_free(&tokens);
+    return true;
+}
+
 bool audio_lm_decode_codec_codes(audio_lm_context * ctx, const int32_t * codes, int32_t n_frames, int32_t n_q,
                                  audio_lm_audio_output * out) {
     if (ctx == nullptr || codes == nullptr || out == nullptr) return false;
@@ -2053,6 +2111,17 @@ codec_speaker * audio_lm_speaker_from_audio(audio_lm_context * ctx, const float 
         return nullptr;
     }
     if (ref_text != nullptr && *ref_text) codec_speaker_set_ref_text(spk, ref_text);
+    return spk;
+}
+
+codec_speaker * audio_lm_speaker_from_ref_codes(audio_lm_context * ctx, const int32_t * codes,
+                                                int32_t n_q, int32_t n_frames) {
+    if (ctx == nullptr || ctx->model == nullptr || codes == nullptr || n_q <= 0 || n_frames <= 0) return nullptr;
+    codec_speaker * spk = nullptr;
+    if (codec_speaker_from_ref_codes(ctx->model, codes, n_q, n_frames, &spk) != CODEC_STATUS_SUCCESS) {
+        ctx->last_error = "voice from reference codes failed";
+        return nullptr;
+    }
     return spk;
 }
 

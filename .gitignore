@@ -19,6 +19,7 @@ dist/
 # Python environments and caches
 .venv/
 .audio-env/
+.audio-deps/
 __pycache__/
 *.egg-info/
 *.pyc

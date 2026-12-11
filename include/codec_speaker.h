@@ -42,6 +42,13 @@ enum codec_status codec_speaker_from_audio(
     struct codec_context * ctx,
     const struct codec_audio * ref,
     struct codec_speaker ** out);
+// A speaker whose slot is the reference clip's codec codes (frame-major,
+// n_frames rows of n_q int32 codes): the in-context voice prompt of
+// MOSS-TTS-Realtime. Caller frees with codec_speaker_free.
+enum codec_status codec_speaker_from_ref_codes(
+    const struct codec_model * model,
+    const int32_t * codes, int32_t n_q, int32_t n_frames,
+    struct codec_speaker ** out);
 
 enum codec_status codec_speaker_save(
     const struct codec_model * model,

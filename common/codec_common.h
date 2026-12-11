@@ -176,6 +176,11 @@ const codec_speaker * audio_lm_builtin_speaker(audio_lm_context * ctx, const cha
 codec_speaker * audio_lm_load_speaker      (audio_lm_context * ctx, const char * path, const char * name);
 codec_speaker * audio_lm_speaker_from_audio(audio_lm_context * ctx, const float * pcm, int32_t n_samples,
                                             int32_t sample_rate, const char * ref_text);
+// A voice whose conditioning is the reference clip's codec codes themselves
+// (MOSS-TTS-Realtime: an in-context voice prompt). `codes` are frame-major:
+// n_frames rows of n_q int32 codes each.
+codec_speaker * audio_lm_speaker_from_ref_codes(audio_lm_context * ctx, const int32_t * codes,
+                                                int32_t n_q, int32_t n_frames);
 bool            audio_lm_save_speaker      (audio_lm_context * ctx, const codec_speaker * spk, const char * path,
                                             const char * name);
 // The voice the generation uses (the model default when none was set;
@@ -446,6 +451,12 @@ bool audio_lm_codec_codes(audio_lm_context * ctx, const int32_t * lm_codes, int3
 // codec_decode of quantizer codes with the decoder speaker.
 bool audio_lm_decode_codec_codes(audio_lm_context * ctx, const int32_t * codes, int32_t n_frames, int32_t n_q,
                                  audio_lm_audio_output * out);
+// Encode mono F32 reference PCM to frame-major quantizer codes using the
+// codec's encoder (resampled to the codec's sample rate). The first `n_q`
+// quantizers are returned; `codes` gets n_frames rows of n_q codes each.
+bool audio_lm_encode_reference_codes(audio_lm_context * ctx, const float * pcm, int32_t n_samples,
+                                     int32_t sample_rate, int32_t n_q,
+                                     std::vector<int32_t> * codes, int32_t * n_frames);
 // The accumulated generation as codec input: quantizer codes (codes, width = n_q)
 // or, for continuous models, frame-major latents (latents, width = dim).
 bool audio_lm_generation_input(audio_lm_context * ctx, std::vector<int32_t> * codes, std::vector<float> * latents,
@@ -520,6 +531,7 @@ struct audio_lm_prompt_info {
     int32_t prefill_text_len      = 12;     // text tokens before audio opens
     int32_t text_pad_id           = -1;     // text lane fill once text ends
     int32_t audio_pad_code        = -1;     // audio lane fill during text-only
+    int32_t reference_audio_pad_id = -1;    // text token that marks one ref-audio frame
     int32_t bos_code_c0           = -1;     // audio BOS in last prefill row cb0
 
     // ── Sequential text→audio (LFM2-Audio) ──────────────────────────────

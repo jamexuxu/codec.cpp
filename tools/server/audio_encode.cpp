@@ -6,6 +6,87 @@
 #include <cstring>
 #include <numeric>
 
+#ifdef CODEC_TTS_SERVER_TEMPO
+extern "C" {
+#include <libavfilter/avfilter.h>
+#include <libavfilter/buffersink.h>
+#include <libavfilter/buffersrc.h>
+#include <libavutil/frame.h>
+#include <libavformat/avformat.h>
+#include <libavcodec/avcodec.h>
+#include <libswresample/swresample.h>
+}
+#endif
+
+bool codec_util_decode_upload(const std::string & path, int32_t max_seconds, std::vector<float> * pcm, std::string * err) {
+#ifdef CODEC_TTS_SERVER_TEMPO
+    AVFormatContext * input = nullptr;
+    AVCodecContext * decoder = nullptr;
+    SwrContext * resampler = nullptr;
+    AVPacket * packet = av_packet_alloc();
+    AVFrame * frame = av_frame_alloc();
+    AVDictionary * options = nullptr;
+    av_dict_set(&options, "protocol_whitelist", "file", 0);
+    av_dict_set(&options, "format_whitelist", "wav,mp3,ogg,aac,flac,matroska,webm,mov,mp4,m4a,3gp,3g2,mj2", 0);
+    auto decode = [&]() -> bool {
+        if (!packet || !frame || avformat_open_input(&input, path.c_str(), nullptr, &options) < 0 ||
+            avformat_find_stream_info(input, nullptr) < 0) return false;
+        const AVCodec * codec = nullptr;
+        const int stream = av_find_best_stream(input, AVMEDIA_TYPE_AUDIO, -1, -1, &codec, 0);
+        if (stream < 0) return false;
+        decoder = avcodec_alloc_context3(codec);
+        if (!decoder || avcodec_parameters_to_context(decoder, input->streams[stream]->codecpar) < 0 ||
+            avcodec_open2(decoder, codec, nullptr) < 0 || decoder->sample_rate <= 0) return false;
+        AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
+        if (swr_alloc_set_opts2(&resampler, &mono, AV_SAMPLE_FMT_FLT, 24000, &decoder->ch_layout,
+                                decoder->sample_fmt, decoder->sample_rate, 0, nullptr) < 0 || swr_init(resampler) < 0) return false;
+        const size_t limit = (size_t) max_seconds * 24000;
+        auto receive = [&]() -> bool {
+            int rc;
+            while ((rc = avcodec_receive_frame(decoder, frame)) >= 0) {
+                const int capacity = swr_get_out_samples(resampler, frame->nb_samples);
+                if (capacity < 0 || (size_t) capacity > limit + 24000) return false;
+                std::vector<float> out((size_t) capacity);
+                uint8_t * dest = reinterpret_cast<uint8_t *>(out.data());
+                const int n = swr_convert(resampler, &dest, capacity, (const uint8_t **) frame->extended_data, frame->nb_samples);
+                av_frame_unref(frame);
+                if (n < 0 || pcm->size() + (size_t) n > limit) return false;
+                pcm->insert(pcm->end(), out.begin(), out.begin() + n);
+            }
+            return rc == AVERROR(EAGAIN) || rc == AVERROR_EOF;
+        };
+        while (av_read_frame(input, packet) >= 0) {
+            const bool ok = packet->stream_index != stream || (avcodec_send_packet(decoder, packet) >= 0 && receive());
+            av_packet_unref(packet);
+            if (!ok) return false;
+        }
+        if (avcodec_send_packet(decoder, nullptr) < 0 || !receive()) return false;
+        float tail[4096];
+        uint8_t * dest = reinterpret_cast<uint8_t *>(tail);
+        int n;
+        while ((n = swr_convert(resampler, &dest, 4096, nullptr, 0)) > 0) {
+            if (pcm->size() + (size_t) n > limit) return false;
+            pcm->insert(pcm->end(), tail, tail + n);
+        }
+        return n == 0 && !pcm->empty();
+    };
+    pcm->clear();
+    const bool ok = decode();
+    av_dict_free(&options);
+    av_packet_free(&packet);
+    av_frame_free(&frame);
+    swr_free(&resampler);
+    avcodec_free_context(&decoder);
+    avformat_close_input(&input);
+    if (!ok) { pcm->clear(); *err = "invalid audio or duration exceeds limit"; }
+    return ok;
+#else
+    (void) path; (void) max_seconds; (void) pcm;
+    *err = "upload decoding requires FFmpeg support";
+    return false;
+#endif
+}
+
 #ifdef CODEC_TTS_SERVER_MP3
 #include <lame/lame.h>
 #endif
@@ -77,6 +158,101 @@ void codec_util_resampler::finish(std::vector<float> * out) {
 }
 
 // ─── Encoders ───────────────────────────────────────────────────────────────
+
+namespace {
+class identity_tempo : public codec_util_tempo {
+public:
+    bool push(const std::vector<float> & pcm, std::vector<float> * out, std::string *) override {
+        *out = pcm;
+        return true;
+    }
+    bool finish(std::vector<float> *, std::string *) override { return true; }
+};
+
+#ifdef CODEC_TTS_SERVER_TEMPO
+class filter_tempo : public codec_util_tempo {
+    AVFilterGraph * graph_ = avfilter_graph_alloc();
+    AVFilterContext * source_ = nullptr;
+    AVFilterContext * sink_ = nullptr;
+    int32_t sr_ = 0;
+    int64_t pts_ = 0;
+
+    bool drain(std::vector<float> * out, std::string * err) {
+        AVFrame * frame = av_frame_alloc();
+        if (!frame) { *err = "cannot allocate tempo output"; return false; }
+        int rc;
+        while ((rc = av_buffersink_get_frame(sink_, frame)) >= 0) {
+            const auto * samples = reinterpret_cast<const float *>(frame->data[0]);
+            out->insert(out->end(), samples, samples + frame->nb_samples);
+            av_frame_unref(frame);
+        }
+        av_frame_free(&frame);
+        if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) return true;
+        *err = "tempo filter output failed";
+        return false;
+    }
+public:
+    ~filter_tempo() override { avfilter_graph_free(&graph_); }
+    bool init(int32_t sr, double speed) {
+        sr_ = sr;
+        if (!graph_) return false;
+        const std::string args = "time_base=1/" + std::to_string(sr) + ":sample_rate=" + std::to_string(sr) + ":sample_fmt=flt:channel_layout=mono";
+        if (avfilter_graph_create_filter(&source_, avfilter_get_by_name("abuffer"), "in", args.c_str(), nullptr, graph_) < 0) return false;
+        AVFilterContext * prev = source_;
+        // Chain factors within [0.5, 2] to avoid sample skipping at high speeds.
+        while (true) {
+            const double factor = std::clamp(speed, 0.5, 2.0);
+            AVFilterContext * next = nullptr;
+            const std::string value = std::to_string(factor);
+            if (avfilter_graph_create_filter(&next, avfilter_get_by_name("atempo"), nullptr, value.c_str(), nullptr, graph_) < 0 ||
+                avfilter_link(prev, 0, next, 0) < 0) return false;
+            prev = next;
+            if (speed == factor) break;
+            speed /= factor;
+        }
+        if (avfilter_graph_create_filter(&sink_, avfilter_get_by_name("abuffersink"), "out", nullptr, nullptr, graph_) < 0 ||
+            avfilter_link(prev, 0, sink_, 0) < 0) return false;
+        return avfilter_graph_config(graph_, nullptr) >= 0;
+    }
+    bool push(const std::vector<float> & pcm, std::vector<float> * out, std::string * err) override {
+        if (pcm.empty()) return true;
+        AVFrame * frame = av_frame_alloc();
+        if (!frame) { *err = "cannot allocate tempo input"; return false; }
+        frame->format = AV_SAMPLE_FMT_FLT;
+        frame->sample_rate = sr_;
+        av_channel_layout_default(&frame->ch_layout, 1);
+        frame->nb_samples = (int) pcm.size();
+        frame->pts = pts_;
+        int rc = av_frame_get_buffer(frame, 0);
+        if (rc >= 0) {
+            std::memcpy(frame->data[0], pcm.data(), pcm.size() * sizeof(float));
+            rc = av_buffersrc_add_frame_flags(source_, frame, 0);
+        }
+        av_frame_free(&frame);
+        if (rc < 0) { *err = "tempo filter input failed"; return false; }
+        pts_ += pcm.size();
+        return drain(out, err);
+    }
+    bool finish(std::vector<float> * out, std::string * err) override {
+        if (av_buffersrc_add_frame_flags(source_, nullptr, 0) < 0) { *err = "tempo filter flush failed"; return false; }
+        return drain(out, err);
+    }
+};
+#endif
+} // namespace
+
+std::unique_ptr<codec_util_tempo> codec_util_tempo::create(int32_t sample_rate, double speed, std::string * err) {
+    if (speed == 1.0) return std::make_unique<identity_tempo>();
+#ifdef CODEC_TTS_SERVER_TEMPO
+    auto tempo = std::make_unique<filter_tempo>();
+    if (tempo->init(sample_rate, speed)) return tempo;
+    *err = "cannot initialize tempo filter";
+#else
+    (void) sample_rate;
+    *err = "speed control requires CODEC_TTS_SERVER_TEMPO";
+#endif
+    return nullptr;
+}
 
 namespace {
 
@@ -449,4 +625,3 @@ std::unique_ptr<codec_util_audio_encoder> codec_util_audio_encoder::create(
     *err = "response_format '" + format + "' has no encoder";
     return nullptr;
 }
-

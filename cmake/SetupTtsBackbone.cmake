@@ -66,6 +66,17 @@ foreach(_v CMAKE_TOOLCHAIN_FILE CMAKE_C_COMPILER CMAKE_CXX_COMPILER
            CMAKE_HIP_COMPILER CMAKE_HIP_ARCHITECTURES AMDGPU_TARGETS
            Vulkan_INCLUDE_DIR Vulkan_LIBRARY Vulkan_GLSLC_EXECUTABLE SPIRV-Headers_DIR)
     if(DEFINED ${_v} AND NOT "${${_v}}" STREQUAL "")
+        # A host build must not forward CMAKE_SYSTEM_NAME: setting it makes
+        # CMake treat the nested configure as cross-compiling, which breaks
+        # ggml's GGML_NATIVE try_run probes.  Same for the host's
+        # processor/version, which only accompany the system name.
+        if(_v STREQUAL "CMAKE_SYSTEM_NAME" AND "${${_v}}" STREQUAL "${CMAKE_HOST_SYSTEM_NAME}")
+            continue()
+        endif()
+        if(_v MATCHES "^CMAKE_SYSTEM_(PROCESSOR|VERSION)$" AND
+           "${CMAKE_SYSTEM_NAME}" STREQUAL "${CMAKE_HOST_SYSTEM_NAME}")
+            continue()
+        endif()
         string(REPLACE ";" "|" _val "${${_v}}")
         list(APPEND _ll_args "-D${_v}=${_val}")
     endif()

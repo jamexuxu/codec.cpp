@@ -357,6 +357,31 @@ enum codec_status codec_speaker_from_audio(
     return CODEC_STATUS_SUCCESS;
 }
 
+enum codec_status codec_speaker_from_ref_codes(
+        const struct codec_model * model,
+        const int32_t * codes,
+        int32_t n_q,
+        int32_t n_frames,
+        struct codec_speaker ** out) {
+    if (model == nullptr || codes == nullptr || n_q <= 0 || n_frames <= 0 || out == nullptr) {
+        return CODEC_STATUS_INVALID_ARG;
+    }
+    *out = nullptr;
+    auto spk = std::make_unique<codec_speaker>();
+    spk->arch = model->arch_name;
+    spk->encoder_hash = model->speaker_encoder_hash;
+    spk->name = "ref";
+    const int64_t ne[2] = { n_q, n_frames };
+    codec_speaker_add_slot(spk.get(), "ref_codes", GGML_TYPE_I32, ne, 2, codes);
+    std::string err;
+    if (!validate_speaker(model, *spk, &err)) {
+        log_error("codec_speaker_from_ref_codes", err);
+        return CODEC_STATUS_INVALID_ARG;
+    }
+    *out = spk.release();
+    return CODEC_STATUS_SUCCESS;
+}
+
 enum codec_status codec_speaker_save(
         const struct codec_model * model,
         const struct codec_speaker * speaker,

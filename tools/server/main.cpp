@@ -12,9 +12,8 @@
 //   GET  /v1/models
 //   GET  /health
 //
-// Differences from OpenAI's API: `response_format` is required (mp3 / opus /
-// aac / flac only when built with their encoder), `voice` names a speaker of
-// the loaded model (omitted = the model default), `speed` must be 1.0 and
+// Compressed formats and pitch-preserving speed adjustment are build options.
+// `voice` accepts a model speaker name or custom voice name / ID.
 // `instructions` is taken only by models with an instruct mode (CosyVoice).
 // Sampling (a codec.cpp extension): llama-server's request fields override
 // the server's --temp / --top-k / ... flags, which override the backbone GGUF's
@@ -39,7 +38,9 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <ctime>
 #include <filesystem>
@@ -70,7 +71,9 @@ struct args {
     std::string speaker_file;
     std::string voice_dir;      // custom voices: stored here (*.gguf + *.json), served by id
     bool        allow_voice_create = false;   // POST /v1/audio/voices (needs voice_dir)
+    bool        require_voice_consent = false;
     std::string model_id;       // `id` reported by /v1/models
+    std::string default_voice;
     std::string host = "127.0.0.1";
     int32_t     port = 8080;
     std::string api_key;
@@ -90,7 +93,7 @@ struct args {
 void print_usage(const char * argv0) {
     std::fprintf(stderr,
         "usage: %s --model CODEC.gguf [--backbone LLAMA.gguf] [--speaker-file SPK.gguf]\n"
-        "          [--voice-dir DIR [--allow-voice-create]]\n"
+        "          [--voice-dir DIR [--allow-voice-create] [--require-voice-consent]] [--default-voice NAME_OR_ID]\n"
         "          [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--model-id NAME]\n"
         "          [--gpu] [--n-threads N] [--parallel N (1)] [--max-frames N] [--override-kv KEY=TYPE:VALUE]\n"
         "          [--segment-bytes N (160; 0 = whole input)] [--stream-chunk-ms N (1000; 0 = per segment)]\n"
@@ -119,8 +122,10 @@ bool parse_args(int argc, char ** argv, args * out) {
         else if (a == "--backbone")     { if (!(v = need())) return false; out->backbone = v; }
         else if (a == "--speaker-file") { if (!(v = need())) return false; out->speaker_file = v; }
         else if (a == "--model-id")     { if (!(v = need())) return false; out->model_id = v; }
+        else if (a == "--default-voice") { if (!(v = need())) return false; out->default_voice = v; }
         else if (a == "--voice-dir")    { if (!(v = need())) return false; out->voice_dir = v; }
         else if (a == "--allow-voice-create") { out->allow_voice_create = true; }
+        else if (a == "--require-voice-consent") { out->require_voice_consent = true; }
         else if (a == "--host")         { if (!(v = need())) return false; out->host = v; }
         else if (a == "--port")         { if (!(v = need())) return false; out->port = std::atoi(v); }
         else if (a == "--api-key")      { if (!(v = need())) return false; out->api_key = v; }
@@ -167,17 +172,16 @@ bool parse_args(int argc, char ** argv, args * out) {
 // as <dir>/<id>.gguf (the voice) + <dir>/<id>.json (name, created_at) and
 // loaded back at start.
 struct custom_voice {
-    std::string     id, name;
+    std::string     id, name, consent;
     int64_t         created_at = 0;
-    codec_speaker * spk = nullptr;
+    std::shared_ptr<codec_speaker> spk;
 };
 
 struct voice_store {
     std::map<std::string, custom_voice> voices;
-    ~voice_store() { for (auto & kv : voices) codec_speaker_free(kv.second.spk); }
 
     json describe(const custom_voice & v) const {
-        return { { "object", "audio.voice" }, { "id", v.id }, { "name", v.name }, { "created_at", v.created_at } };
+        return { { "object", "audio.voice" }, { "id", v.id }, { "name", v.name }, { "created_at", v.created_at }, { "type", "audio_sample" } };
     }
     void load(codec_audio_lm * alm, const std::string & dir) {
         std::error_code ec;
@@ -190,9 +194,10 @@ struct voice_store {
             custom_voice v;
             v.id = meta["id"].get<std::string>();
             v.name = meta.value("name", v.id);
+            v.consent = meta.value("consent", std::string{});
             v.created_at = meta.value("created_at", (int64_t) 0);
             const std::string gguf = (std::filesystem::path(dir) / (v.id + ".gguf")).string();
-            v.spk = codec_audio_lm_load_voice(alm, gguf.c_str(), nullptr);
+            v.spk = std::shared_ptr<codec_speaker>(codec_audio_lm_load_voice(alm, gguf.c_str(), nullptr), codec_speaker_free);
             if (v.spk == nullptr) {
                 std::fprintf(stderr, "voice %s skipped: %s\n", v.id.c_str(), codec_audio_lm_last_error(alm));
                 continue;
@@ -200,17 +205,38 @@ struct voice_store {
             voices[v.id] = v;
         }
     }
-    const codec_speaker * find(const std::string & id) const {
+    std::shared_ptr<codec_speaker> find(const std::string & id) const {
         const auto it = voices.find(id);
-        return it == voices.end() ? nullptr : it->second.spk;
+        if (it != voices.end()) return it->second.spk;
+        std::shared_ptr<codec_speaker> match;
+        for (const auto & kv : voices) {
+            if (kv.second.name != id) continue;
+            if (match) return nullptr; // ambiguous legacy name: use the id
+            match = kv.second.spk;
+        }
+        return match;
     }
 };
 
 std::string new_voice_id() {
-    static std::mt19937_64 rng(std::random_device{}() ^ (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count());
+    thread_local std::mt19937_64 rng(std::random_device{}() ^ (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count());
     char buf[32];
     std::snprintf(buf, sizeof buf, "voice_%016llx", (unsigned long long) rng());
     return buf;
+}
+
+// Write metadata atomically so a restart never sees a partially written JSON file.
+bool save_metadata(const std::filesystem::path & path, const json & value) {
+    auto tmp = path;
+    tmp += ".tmp";
+    std::ofstream f(tmp, std::ios::binary);
+    f << value.dump();
+    f.close();
+    std::error_code ec;
+    if (f) std::filesystem::rename(tmp, path, ec);
+    if (f && !ec) return true;
+    std::filesystem::remove(tmp, ec);
+    return false;
 }
 
 json error_json(const std::string & message, const char * type, const char * param) {
@@ -355,8 +381,20 @@ int main(int argc, char ** argv) {
     }
     std::mutex voices_mutex;   // `custom`; runs and voice work wait for a slot in the runner
     voice_store custom;
+    std::map<std::string, json> consents;
+    const auto consent_dir = std::filesystem::path(a.voice_dir) / "consents";
     if (!a.voice_dir.empty()) {
         codec_common::tts_runner_with_audio_lm(session, [&](codec_audio_lm * alm) { custom.load(alm, a.voice_dir); });
+        std::error_code ec;
+        std::filesystem::create_directories(consent_dir, ec);
+        for (const auto & entry : std::filesystem::directory_iterator(consent_dir, ec)) {
+            if (entry.path().extension() != ".json") continue;
+            std::ifstream f(entry.path());
+            const auto meta = json::parse(f, nullptr, false);
+            const auto id = entry.path().stem().string();
+            if (meta.is_object() && meta.value("id", std::string{}) == id &&
+                std::filesystem::exists(consent_dir / (id + ".wav"))) consents[id] = meta;
+        }
         std::fprintf(stderr, "tts-server: %zu custom voices in %s%s\n", custom.voices.size(), a.voice_dir.c_str(),
                      a.allow_voice_create ? " (creation enabled)" : "");
     }
@@ -382,20 +420,114 @@ int main(int argc, char ** argv) {
 
     svr.Get("/v1/audio/voices", [&](const httplib::Request &, httplib::Response & res) {
         json j = { { "voices", info.voices } };
-        j["default"] = info.default_voice.empty() ? json(nullptr) : json(info.default_voice);
+        const auto & default_voice = a.default_voice.empty() ? info.default_voice : a.default_voice;
+        j["default"] = default_voice.empty() ? json(nullptr) : json(default_voice);
         json list = json::array();
         {
             std::lock_guard<std::mutex> lock(voices_mutex);
             for (const auto & kv : custom.voices) list.push_back(custom.describe(kv.second));
         }
         j["custom"] = list;
+        j["object"] = "list";
+        j["data"] = list;
+        j["has_more"] = false;
         res.set_content(j.dump(), "application/json");
     });
 
-    // Create a voice from a recording: multipart `name` + `audio_sample`
-    // (WAV, at most 30 s); `ref_text`, the sample's transcript, is a
-    // codec.cpp extension models that prompt with it use. OpenAI's `consent`
-    // is not checked here.
+    svr.Post("/v1/audio/voice_consents", [&](const httplib::Request & req, httplib::Response & res) {
+        if (!a.allow_voice_create) { send_error(res, 403, "voice management disabled"); return; }
+        if (!req.is_multipart_form_data() || !req.form.has_field("name") || !req.form.has_field("language") || !req.form.has_file("recording")) {
+            send_error(res, 400, "multipart name, language and recording are required"); return;
+        }
+        const auto name = req.form.get_field("name"), language = req.form.get_field("language");
+        const auto bytes = req.form.get_file("recording").content;
+        if (name.empty() || name.size() > 256 || language.empty() || bytes.empty() || bytes.size() > 10 * 1024 * 1024) {
+            send_error(res, 400, "invalid consent recording or metadata"); return;
+        }
+        const auto id = "cons_" + new_voice_id().substr(6);
+        const auto path = consent_dir / (id + ".wav");
+        std::ofstream file(path, std::ios::binary);
+        file.write(bytes.data(), bytes.size());
+        file.close();
+        std::vector<float> pcm;
+        int32_t n = 0, sr = 0;
+        std::string err;
+        std::error_code ec;
+        if (!file || (!codec_common::load_ref_audio(path.string(), pcm, &n, &sr, &err) &&
+                      !codec_util_decode_upload(path.string(), 120, &pcm, &err)) || pcm.empty()) {
+            std::filesystem::remove(path, ec);
+            send_error(res, 400, "recording must contain valid audio"); return;
+        }
+        json meta{{"id", id}, {"object", "audio.voice_consent"}, {"name", name}, {"language", language}, {"created_at", std::time(nullptr)}};
+        std::lock_guard<std::mutex> lock(voices_mutex);
+        if (!save_metadata(consent_dir / (id + ".json"), meta)) {
+            std::filesystem::remove(path, ec);
+            send_error(res, 500, "cannot save consent", "server_error"); return;
+        }
+        consents[id] = meta;
+        res.set_content(meta.dump(), "application/json");
+    });
+    svr.Get("/v1/audio/voice_consents", [&](const httplib::Request & req, httplib::Response & res) {
+        std::lock_guard<std::mutex> lock(voices_mutex);
+        int limit = 20;
+        if (req.has_param("limit")) {
+            const auto value = req.get_param_value("limit");
+            char * end = nullptr;
+            const long parsed = std::strtol(value.c_str(), &end, 10);
+            if (end == value.c_str() || *end || parsed < 1 || parsed > 100) { send_error(res, 400, "invalid limit"); return; }
+            limit = (int) parsed;
+        }
+        auto it = consents.begin();
+        if (req.has_param("after")) {
+            it = consents.find(req.get_param_value("after"));
+            if (it == consents.end()) { send_error(res, 400, "unknown cursor"); return; }
+            ++it;
+        }
+        json data = json::array();
+        for (; it != consents.end() && (int) data.size() < limit; ++it) data.push_back(it->second);
+        res.set_content(json{{"object", "list"}, {"data", data}, {"has_more", it != consents.end()},
+            {"first_id", data.empty() ? json(nullptr) : data.front()["id"]},
+            {"last_id", data.empty() ? json(nullptr) : data.back()["id"]}}.dump(), "application/json");
+    });
+    const std::string consent_route = R"(/v1/audio/voice_consents/([^/]+))";
+    svr.Get(consent_route, [&](const httplib::Request & req, httplib::Response & res) {
+        std::lock_guard<std::mutex> lock(voices_mutex);
+        const auto it = consents.find(req.matches[1].str());
+        if (it == consents.end()) { send_error(res, 404, "consent not found"); return; }
+        res.set_content(it->second.dump(), "application/json");
+    });
+    svr.Post(consent_route, [&](const httplib::Request & req, httplib::Response & res) {
+        if (!a.allow_voice_create) { send_error(res, 403, "voice management disabled"); return; }
+        const auto body = json::parse(req.body, nullptr, false);
+        if (!body.is_object() || !body.contains("name") || !body["name"].is_string() || body["name"].get<std::string>().empty() || body["name"].get<std::string>().size() > 256) {
+            send_error(res, 400, "a valid name is required"); return;
+        }
+        std::lock_guard<std::mutex> lock(voices_mutex);
+        const auto it = consents.find(req.matches[1].str());
+        if (it == consents.end()) { send_error(res, 404, "consent not found"); return; }
+        auto meta = it->second;
+        meta["name"] = body["name"];
+        if (!save_metadata(consent_dir / (it->first + ".json"), meta)) { send_error(res, 500, "cannot save consent", "server_error"); return; }
+        it->second = meta;
+        res.set_content(meta.dump(), "application/json");
+    });
+    svr.Delete(consent_route, [&](const httplib::Request & req, httplib::Response & res) {
+        if (!a.allow_voice_create) { send_error(res, 403, "voice management disabled"); return; }
+        std::lock_guard<std::mutex> lock(voices_mutex);
+        const auto id = req.matches[1].str();
+        const auto it = consents.find(id);
+        if (it == consents.end()) { send_error(res, 404, "consent not found"); return; }
+        std::error_code ec;
+        std::filesystem::remove(consent_dir / (id + ".json"), ec);
+        if (ec) { send_error(res, 500, "cannot delete consent", "server_error"); return; }
+        consents.erase(it);
+        std::filesystem::remove(consent_dir / (id + ".wav"), ec);
+        res.set_content(json{{"id", id}, {"object", "audio.voice_consent"}, {"deleted", true}}.dump(), "application/json");
+    });
+
+    // Create a voice from a recording (at most 30 s). A supplied consent ID
+    // must refer to a local recording; installations may require it.
+    // ref_text is an optional transcript for models that use it.
     svr.Post("/v1/audio/voices", [&](const httplib::Request & req, httplib::Response & res) {
         if (a.voice_dir.empty() || !a.allow_voice_create) {
             send_error(res, 403, "voice creation is disabled (start the server with --voice-dir DIR --allow-voice-create)");
@@ -406,46 +538,92 @@ int main(int argc, char ** argv) {
             return;
         }
         const std::string name = req.form.get_field("name");
+        if (name.empty() || name.size() > 256) { send_error(res, 400, "invalid voice name"); return; }
+        if (req.form.has_field("type") && req.form.get_field("type") != "audio_sample") {
+            send_error(res, 400, "this model supports audio_sample voice creation only"); return;
+        }
         const std::string ref_text = req.form.has_field("ref_text") ? req.form.get_field("ref_text") : "";
+        const std::string consent = req.form.has_field("consent") ? req.form.get_field("consent") : "";
+        {
+            std::lock_guard<std::mutex> lock(voices_mutex);
+            if ((a.require_voice_consent || !consent.empty()) && !consents.count(consent)) {
+                send_error(res, 400, "valid consent recording ID required", "invalid_request_error", "consent"); return;
+            }
+        }
         const std::string id = new_voice_id();
         const std::filesystem::path dir(a.voice_dir);
         const std::string upload = (dir / ("." + id + ".wav")).string();
+        const std::string & bytes = req.form.get_file("audio_sample").content;
+        if (bytes.empty() || bytes.size() > 10 * 1024 * 1024) { send_error(res, 400, "invalid audio_sample size"); return; }
         {
             std::ofstream f(upload, std::ios::binary);
-            const std::string & bytes = req.form.get_file("audio_sample").content;
             f.write(bytes.data(), (std::streamsize) bytes.size());
         }
         std::vector<float> pcm;
         int32_t n = 0, sr = 0;
         std::string err;
-        const bool read = codec_common::load_ref_audio(upload, pcm, &n, &sr, &err);
+        bool read = codec_common::load_ref_audio(upload, pcm, &n, &sr, &err);
+        if (!read && codec_util_decode_upload(upload, 30, &pcm, &err)) {
+            read = true;
+            sr = 24000;
+            n = (int32_t) pcm.size();
+        }
         std::error_code ec;
         std::filesystem::remove(upload, ec);
-        if (!read || n <= 0) { send_error(res, 400, "audio_sample is not a PCM16 WAV file", "invalid_request_error", "audio_sample"); return; }
+        if (!read || n <= 0 || sr <= 0) { send_error(res, 400, "invalid audio_sample or duration exceeds limit", "invalid_request_error", "audio_sample"); return; }
         if (n > (int64_t) 30 * sr) { send_error(res, 400, "audio_sample is longer than 30 seconds", "invalid_request_error", "audio_sample"); return; }
 
         custom_voice v;
         v.id = id;
         v.name = name;
+        v.consent = consent;
         v.created_at = (int64_t) std::time(nullptr);
         int status = 0;
         std::string fail;
         codec_common::tts_runner_with_audio_lm(session, [&](codec_audio_lm * alm) {
-            v.spk = codec_audio_lm_create_voice(alm, pcm.data(), n, sr, ref_text.empty() ? nullptr : ref_text.c_str());
+            v.spk = std::shared_ptr<codec_speaker>(codec_audio_lm_create_voice(alm, pcm.data(), n, sr, ref_text.empty() ? nullptr : ref_text.c_str()), codec_speaker_free);
             if (v.spk == nullptr) { status = 400; fail = codec_audio_lm_last_error(alm); return; }
-            if (!codec_audio_lm_save_voice(alm, v.spk, (dir / (id + ".gguf")).string().c_str(), id.c_str())) {
-                codec_speaker_free(v.spk);
+            if (!codec_audio_lm_save_voice(alm, v.spk.get(), (dir / (id + ".gguf")).string().c_str(), id.c_str())) {
+                v.spk.reset();
                 status = 500;
                 fail = codec_audio_lm_last_error(alm);
             }
         });
         if (status == 400) { send_error(res, 400, fail, "invalid_request_error", "audio_sample"); return; }
         if (status != 0) { send_error(res, 500, fail, "server_error"); return; }
-        std::ofstream((dir / (id + ".json")).string()) << json{ { "id", id }, { "name", name }, { "created_at", v.created_at } }.dump();
         std::lock_guard<std::mutex> lock(voices_mutex);
+        if (custom.find(name) || std::find(info.voices.begin(), info.voices.end(), name) != info.voices.end()) {
+            std::filesystem::remove(dir / (id + ".gguf"), ec);
+            send_error(res, 409, "voice name already exists"); return;
+        }
+        auto meta = custom.describe(v);
+        if (!consent.empty()) meta["consent"] = consent;
+        if ((!consent.empty() && !consents.count(consent)) || !save_metadata(dir / (id + ".json"), meta)) {
+            std::filesystem::remove(dir / (id + ".gguf"), ec);
+            std::filesystem::remove(dir / (id + ".json"), ec);
+            send_error(res, 500, "cannot save voice metadata", "server_error"); return;
+        }
         custom.voices[id] = v;
         std::fprintf(stderr, "voice %s (%s): %.1fs reference\n", id.c_str(), name.c_str(), (double) n / sr);
         res.set_content(custom.describe(v).dump(), "application/json");
+    });
+
+    svr.Delete(R"(/v1/audio/voices/([^/]+))", [&](const httplib::Request & req, httplib::Response & res) {
+        if (!a.allow_voice_create) { send_error(res, 403, "voice management disabled"); return; }
+        std::lock_guard<std::mutex> lock(voices_mutex);
+        const std::string id = req.matches[1];
+        const auto it = custom.voices.find(id);
+        if (it == custom.voices.end()) { send_error(res, 404, "voice not found"); return; }
+        if (a.default_voice == id || a.default_voice == it->second.name) {
+            send_error(res, 409, "cannot delete configured default voice"); return;
+        }
+        std::error_code ec;
+        const std::filesystem::path dir(a.voice_dir);
+        std::filesystem::remove(dir / (id + ".json"), ec);
+        if (ec) { send_error(res, 500, "cannot remove voice metadata", "server_error"); return; }
+        custom.voices.erase(it);
+        std::filesystem::remove(dir / (id + ".gguf"), ec);
+        res.set_content(json{{"id", id}, {"object", "audio.voice.deleted"}, {"deleted", true}}.dump(), "application/json");
     });
 
     svr.Post("/v1/audio/speech", [&](const httplib::Request & req, httplib::Response & res) {
@@ -458,7 +636,7 @@ int main(int argc, char ** argv) {
             return true;
         };
         std::string model, input, voice, instructions, format, stream_format;
-        const codec_speaker * custom_spk = nullptr;
+        std::shared_ptr<codec_speaker> custom_spk;
         if (body.contains("voice") && body["voice"].is_object()) {
             // A custom voice: {"id": "voice_..."}.
             const json & vid = body["voice"]["id"];
@@ -484,25 +662,31 @@ int main(int argc, char ** argv) {
             send_error(res, 400, "'input' exceeds 4096 characters", "invalid_request_error", "input");
             return;
         }
-        const std::vector<std::string> formats = codec_util_audio_formats();
         if (format.empty()) {
-            std::string list;
-            for (const auto & f : formats) list += (list.empty() ? "" : ", ") + f;
-            send_error(res, 400, "'response_format' is required (this server encodes: " + list + ")",
-                       "invalid_request_error", "response_format");
-            return;
+            const auto formats = codec_util_audio_formats();
+            if (std::find(formats.begin(), formats.end(), "mp3") == formats.end()) {
+                send_error(res, 400, "response_format is required in builds without MP3", "invalid_request_error", "response_format");
+                return;
+            }
+            format = "mp3";
         }
         if (!stream_format.empty() && stream_format != "audio" && stream_format != "sse") {
             send_error(res, 400, "stream_format '" + stream_format + "' is not supported",
                        "invalid_request_error", "stream_format");
             return;
         }
+        double speed = 1.0;
         if (body.contains("speed") && !body["speed"].is_null()) {
-            if (!body["speed"].is_number() || body["speed"].get<double>() != 1.0) {
-                send_error(res, 400, "'speed' other than 1.0 is not supported", "invalid_request_error", "speed");
+            if (!body["speed"].is_number() || !std::isfinite(body["speed"].get<double>()) ||
+                body["speed"].get<double>() < 0.25 || body["speed"].get<double>() > 4.0) {
+                send_error(res, 400, "'speed' must be between 0.25 and 4.0", "invalid_request_error", "speed");
                 return;
             }
+            speed = body["speed"].get<double>();
         }
+        std::string tempo_err;
+        auto tempo = codec_util_tempo::create(k_out_sample_rate, speed, &tempo_err);
+        if (!tempo) { send_error(res, 400, tempo_err, "invalid_request_error", "speed"); return; }
         // llama-server's sampling fields (numbers; samplers a ';' string or an array).
         codec_common::tts_runner_params rs = lp;
         for (const auto & o : codec_common::tts_sampling_options()) {
@@ -532,6 +716,7 @@ int main(int argc, char ** argv) {
             send_error(res, 400, "this model takes no 'instructions'", "invalid_request_error", "instructions");
             return;
         }
+        if (voice.empty() && !custom_spk) voice = a.default_voice;
         if (!voice.empty() && custom_spk == nullptr) {
             std::lock_guard<std::mutex> lock(voices_mutex);
             custom_spk = custom.find(voice);   // a custom voice's id given as a string
@@ -567,7 +752,7 @@ int main(int argc, char ** argv) {
         rp.text         = input;
         rp.voice        = voice;
         rp.speaker_file = custom_spk ? "" : a.speaker_file;
-        rp.voice_spk    = custom_spk;
+        rp.voice_spk    = custom_spk.get();
         rp.instruct     = instructions;
         const bool sse  = stream_format == "sse";
 
@@ -576,22 +761,27 @@ int main(int argc, char ** argv) {
         // the response, so a run that fails before any audio still gets an
         // error status, not a truncated 200.
         auto st = std::make_shared<speech_stream>();
-        st->worker = std::thread([&, st, rp, enc = std::move(enc), format, n_chars, sse]() mutable {
+        st->worker = std::thread([&, st, rp, custom_spk, enc = std::move(enc), tempo = std::move(tempo), format, n_chars, sse]() mutable {
             std::unique_ptr<codec_util_resampler> rs;
             size_t n_out = 0;
             std::string err;
             auto encode = [&](const std::vector<float> & pcm) {
+                if (pcm.empty()) return true;
                 n_out += pcm.size();
                 std::string bytes;
                 if (!enc->push(pcm.data(), pcm.size(), &bytes, &err)) return false;
                 return st->put(std::move(bytes));
+            };
+            auto adjust = [&](const std::vector<float> & pcm) {
+                std::vector<float> out;
+                return tempo->push(pcm, &out, &err) && encode(out);
             };
             rp.on_audio = [&](const float * pcm, int32_t n, int32_t sr, int32_t nch) {
                 if (!rs) rs = std::make_unique<codec_util_resampler>(sr, k_out_sample_rate);
                 const std::vector<float> mono = codec_common::downmix_mono(pcm, (size_t) n, nch);
                 std::vector<float> out;
                 rs->push(mono.data(), mono.size(), &out);
-                return encode(out);
+                return adjust(out);
             };
             codec_common::tts_runner_result r;
             bool ok = codec_common::tts_runner_run(session, rp, &r);
@@ -599,7 +789,11 @@ int main(int argc, char ** argv) {
             if (ok && rs) {
                 std::vector<float> out;
                 rs->finish(&out);
-                ok = encode(out);
+                ok = adjust(out);
+            }
+            if (ok) {
+                std::vector<float> out;
+                ok = tempo->finish(&out, &err) && encode(out);
             }
             std::string tail;
             ok = ok && enc->finish(&tail, &err) && st->put(std::move(tail));

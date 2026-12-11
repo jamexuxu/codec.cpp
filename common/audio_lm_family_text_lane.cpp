@@ -22,6 +22,18 @@
 namespace codec_common {
 namespace {
 
+// Number of frames in a realtime voice's in-context reference codes, or 0
+// when the speaker is not one (no ref_codes slot / wrong shape).
+int32_t ref_frame_count(const codec_speaker * spk, int32_t n_cb) {
+    if (spk == nullptr || n_cb <= 0) return 0;
+    enum codec_speaker_slot_type type = CODEC_SPEAKER_SLOT_F32;
+    int64_t ne[4] = {0, 0, 0, 0};
+    const void * data = nullptr;
+    if (!codec_speaker_get_slot(spk, "ref_codes", &type, ne, &data)) return 0;
+    if (type != CODEC_SPEAKER_SLOT_I32 || ne[0] != n_cb || ne[1] <= 0) return 0;
+    return (int32_t) ne[1];
+}
+
 class text_lane_family : public alm_family {
 public:
     using alm_family::alm_family;
@@ -141,13 +153,55 @@ public:
     using text_lane_family::text_lane_family;
     const char * name() const override { return "realtime"; }
 
+    void caps(codec_audio_lm_caps * out) const override {
+        text_lane_family::caps(out);
+        // Cloning is in-context: the reference clip is encoded to RVQ codes
+        // and spliced into the <|im_start|>context turn. No speaker encoder.
+        out->takes_ref_audio = true;
+        out->takes_ref_text  = false;
+    }
+
+    // The voice prompt: encode the clip with the codec, then keep the codes
+    // as the speaker's `ref_codes` slot (persisted by the normal voice API).
+    codec_speaker * create_voice(const float * pcm, int32_t n_samples, int32_t sample_rate,
+                                 const char * /*ref_text*/) override {
+        const int32_t n_cb = audio_lm_n_codebook(alm_);
+        if (n_cb <= 0) { fail("this model has no codebook count"); return nullptr; }
+        std::vector<int32_t> codes;
+        int32_t n_frames = 0;
+        if (!audio_lm_encode_reference_codes(alm_, pcm, n_samples, sample_rate, n_cb, &codes, &n_frames)) {
+            fail_alm("reference encode");
+            return nullptr;
+        }
+        codec_speaker * spk = audio_lm_speaker_from_ref_codes(alm_, codes.data(), n_cb, n_frames);
+        if (spk == nullptr) fail_alm("reference voice");
+        return spk;
+    }
+
     // Prompt: {the GGUF's context}<__codec:text__>{text} (BOS added; the text
-    // streams into the assistant turn, one token per frame).
+    // streams into the assistant turn, one token per frame). A cloned voice
+    // inserts the reference processor's context turn:
+    //   <|im_start|>context
+    //   The assistant section should be synthesized using the following
+    //   voice timbre:<|audio_pad|> x n_frames<|im_end|>
+    // between the system turn and the user turn.
     bool tts_format(const alm_tts_request & req, const alm_vocab & vocab, alm_format * out) override {
         if (!vocab.valid()) return fail("this model needs the backbone vocabulary");
         audio_lm_prompt_info pi;
         if (!audio_lm_get_prompt_info(alm_, &pi)) return fail_alm("prompt info");
-        out->prompt = pi.prompt_prefix + pi.prompt_suffix + alm_codec_marker("text") + req.text;
+        std::string prefix = pi.prompt_prefix;
+        const int32_t n_ref = ref_frame_count(req.voice, audio_lm_n_codebook(alm_));
+        if (n_ref > 0) {
+            std::string ctx =
+                "<|im_start|>context\nThe assistant section should be synthesized using the following voice timbre:";
+            for (int32_t i = 0; i < n_ref; ++i) ctx += "<|audio_pad|>";
+            ctx += "<|im_end|>\n";
+            const std::string user_open = "<|im_start|>user\n";
+            const size_t pos = prefix.rfind(user_open);
+            if (pos == std::string::npos) return fail("realtime prompt has no user turn");
+            prefix.insert(pos, ctx);
+        }
+        out->prompt = prefix + pi.prompt_suffix + alm_codec_marker("text") + req.text;
         alm_completion & d = out->desc;
         d.flow   = CODEC_AUDIO_LM_FLOW_CODEC_HEAD;
         d.n_embd = audio_lm_hidden_dim(alm_);
@@ -169,11 +223,35 @@ public:
         if (ctx_toks.empty() || text_.empty()) return fail("empty context or text tokens");
         const int32_t prefill_n = std::min<int32_t>(pi_.prefill_text_len, (int32_t) text_.size());
         const std::vector<int32_t> pad((size_t) n_cb_, pi_.audio_pad_code);
+
+        // The voice context's <|audio_pad|> rows carry the reference codes;
+        // every other prompt row keeps the codec pad in its audio lanes.
+        const int32_t * ref = nullptr;
+        int32_t n_ref = 0;
+        if (req.voice != nullptr) {
+            enum codec_speaker_slot_type type = CODEC_SPEAKER_SLOT_F32;
+            int64_t ne[4] = {0, 0, 0, 0};
+            const void * data = nullptr;
+            if (codec_speaker_get_slot(req.voice, "ref_codes", &type, ne, &data) &&
+                type == CODEC_SPEAKER_SLOT_I32 && ne[0] == n_cb_ && ne[1] > 0) {
+                ref = static_cast<const int32_t *>(data);
+                n_ref = (int32_t) ne[1];
+            }
+        }
         std::vector<float> rows((ctx_toks.size() + (size_t) prefill_n) * hidden_);
         size_t r = 0;
+        int32_t ref_i = 0;
         for (int32_t t : ctx_toks) {
-            if (!compose(t, pad.data(), rows.data() + r++ * hidden_)) return false;
+            std::vector<int32_t> codes = pad;
+            if (t == pi_.reference_audio_pad_id && ref_i < n_ref) {
+                for (int32_t cb = 0; cb < n_cb_; ++cb) {
+                    codes[(size_t) cb] = ref[(size_t) ref_i * (size_t) n_cb_ + (size_t) cb];
+                }
+                ++ref_i;
+            }
+            if (!compose(t, codes.data(), rows.data() + r++ * hidden_)) return false;
         }
+        if (ref_i != n_ref) return fail("voice reference frames do not match the prompt");
         for (int32_t i = 0; i < prefill_n; ++i) {
             std::vector<int32_t> codes = pad;
             if (i == prefill_n - 1) codes[0] = pi_.bos_code_c0;

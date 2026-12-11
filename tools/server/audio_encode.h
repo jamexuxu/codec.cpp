@@ -35,6 +35,18 @@ std::vector<std::string> codec_util_audio_formats();
 // True when this build can encode `format`; else *err says why.
 bool codec_util_audio_format_ok(const std::string & format, std::string * err);
 
+// Decode an uploaded audio file to 24 kHz mono, with a bounded duration.
+bool codec_util_decode_upload(const std::string & path, int32_t max_seconds, std::vector<float> * pcm, std::string * err);
+
+// Pitch-preserving streaming tempo adjustment (FFmpeg atempo when enabled).
+class codec_util_tempo {
+public:
+    virtual ~codec_util_tempo() = default;
+    virtual bool push(const std::vector<float> & pcm, std::vector<float> * out, std::string * err) = 0;
+    virtual bool finish(std::vector<float> * out, std::string * err) = 0;
+    static std::unique_ptr<codec_util_tempo> create(int32_t sample_rate, double speed, std::string * err);
+};
+
 // Mono F32 → encoded bytes, a piece at a time.  push / finish append the
 // bytes ready so far to *out.
 class codec_util_audio_encoder {
@@ -52,4 +64,3 @@ public:
 protected:
     std::string content_type_;
 };
-
