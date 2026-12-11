@@ -106,6 +106,7 @@ struct codec_audio_lm_caps {
     int32_t  sample_rate;           // output PCM rate
     int32_t  segment_bytes;         // segment size codec_audio_lm_tts_split uses by default
                                     // (0 = the model takes whole texts)
+    bool     realtime_text;         // supports text-lane continuation and incremental input
 };
 
 void codec_audio_lm_get_caps(const struct codec_audio_lm * ctx, struct codec_audio_lm_caps * out);
@@ -198,6 +199,14 @@ struct codec_audio_lm_tts_request {
     float        lm_guidance;   // classifier-free guidance weight of the backbone pair
     float        flow_guidance; // guidance of a flow / diffusion decoder
     int32_t      flow_steps;    // steps of a flow / diffusion decoder
+    // Realtime text-lane models only. A continuation assumes the host has
+    // retained or replayed the previous successful turn's backbone rows.
+    const char * user_text;
+    bool         continuation;
+    // Optional incremental text source: 1 = nonempty UTF-8 fragment, 0 =
+    // end of text, -1 = cancelled/error. Fragment is borrowed until next call.
+    int (*next_text)(void * user_data, const char ** fragment);
+    void * text_user_data;
 };
 
 struct codec_audio_lm_tts_request codec_audio_lm_default_tts_request(void);

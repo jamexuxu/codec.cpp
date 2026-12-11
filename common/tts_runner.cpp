@@ -303,6 +303,8 @@ struct tts_runner_slot {
     codec_audio_lm * alm  = nullptr;
     llama_context  * lctx = nullptr;
     bool             busy = false;
+    std::weak_ptr<tts_runner_history> cached_history;
+    int32_t cached_rows = 0;
 };
 
 // Session: the weights (codec, backbone) loaded once, and n_parallel slots
@@ -359,7 +361,25 @@ static bool run_one(tts_runner_session * s, tts_runner_slot * sl, const tts_runn
         out->error = what + ": " + codec_audio_lm_last_error(alm);
         return false;
     };
-    const codec_audio_lm_tts_request req = tts_runner_request(a);
+    codec_audio_lm_tts_request req = tts_runner_request(a);
+    req.user_text = a.user_text.empty() ? nullptr : a.user_text.c_str();
+    req.continuation = a.history && a.history->n_rows > 0;
+    struct text_source {
+        const tts_runner_params & params;
+        std::string fragment;
+    } source{a, {}};
+    if (a.next_text) {
+        req.text_user_data = &source;
+        req.next_text = [](void * ud, const char ** text) -> int {
+            auto & src = *static_cast<text_source *>(ud);
+            const int rc = src.params.next_text(src.fragment);
+            *text = src.fragment.c_str();
+            return rc;
+        };
+    }
+    const bool reuse = req.continuation && sl->cached_history.lock() == a.history && sl->cached_rows == a.history->n_rows;
+    // A failed or unrelated run must never leave a reusable partial cache.
+    sl->cached_history.reset();
     codec_audio_lm_format f;
     if (!codec_audio_lm_tts_format(alm, &req, &cv, &f)) return fail("prompt");
     codec_audio_lm_completion c;
@@ -411,8 +431,21 @@ static bool run_one(tts_runner_session * s, tts_runner_slot * sl, const tts_runn
     // Prompt: chunk i of every sequence in one batch (sequence q on seq_id q),
     // outputs on each sequence's last row; every position's hidden state when
     // the model asks for them.
-    llama_memory_clear(llama_get_memory(lctx), true);   // every generation starts from an empty context
     int32_t n_past = 0;
+    std::vector<float> turn_rows;
+    if (!reuse) llama_memory_clear(llama_get_memory(lctx), true);
+    if (req.continuation) {
+        n_past = a.history->n_rows;
+        if (n_past >= n_ctx || a.history->rows.size() != (size_t) n_past * c.n_embd) {
+            out->error = "invalid or full voice session context; reset the session";
+            return false;
+        }
+        if (!reuse && !decode_embd(lctx, a.history->rows.data(), c.n_embd, n_past, 1, 0)) {
+            out->error = "voice session context replay failed";
+            return false;
+        }
+    }
+    out->cache_reused = reuse;
     std::vector<float> prompt_hidden;
     for (int32_t i = 0; i < c.n_chunks; ++i) {
         const codec_audio_lm_chunk & ch = c.chunks[i];
@@ -434,6 +467,7 @@ static bool run_one(tts_runner_session * s, tts_runner_slot * sl, const tts_runn
             if (c.needs_prompt_hidden) { out->error = "prompt hidden states over embedding chunks are not supported"; return false; }
             if (n_past + ch.n + 1 >= n_ctx) { out->error = "the prompt does not fit the backbone context"; return false; }
             if (!decode_embd(lctx, src, c.n_embd, ch.n, n_seq, n_past)) { out->error = "prompt decode failed"; return false; }
+            if (a.history) turn_rows.insert(turn_rows.end(), src, src + (size_t) ch.n * c.n_embd);
             n_past += ch.n;
             continue;
         }
@@ -505,6 +539,7 @@ static bool run_one(tts_runner_session * s, tts_runner_slot * sl, const tts_runn
                 std::memcpy(rows.data() + (size_t) q * c.n_embd, codec_audio_lm_next_embd(alm, q), (size_t) c.n_embd * sizeof(float));
             }
             ok = decode_embd(lctx, rows.data(), c.n_embd, 1, n_seq, n_past);
+            if (ok && a.history) turn_rows.insert(turn_rows.end(), rows.begin(), rows.end());
         }
         if (!ok) { out->error = "decode failed"; return false; }
         ++n_past;
@@ -514,14 +549,32 @@ static bool run_one(tts_runner_session * s, tts_runner_slot * sl, const tts_runn
     if (stop == nullptr) stop = codec_audio_lm_stop_reason(alm);
     out->n_frames    = frames;
     out->stop_reason = stop;
-    if (streaming) return so->finish();
+    if (a.history && out->stop_reason != "eos_code_c0") {
+        out->error = "voice session turn did not reach audio EOS (frame/context limit); shorten the turn or reset the session";
+        return false;
+    }
+    auto commit_history = [&] {
+        if (!a.history) return;
+        a.history->rows.insert(a.history->rows.end(), turn_rows.begin(), turn_rows.end());
+        a.history->n_rows = n_past;
+        out->context_rows = n_past;
+        sl->cached_history = a.history;
+        sl->cached_rows = n_past;
+    };
+    if (streaming) {
+        if (!so->finish()) return false;
+        commit_history();
+        return true;
+    }
 
     codec_pcm_buffer buf{};
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = codec_audio_lm_decode(alm, &buf);
     out->decode_ms += ms_since(t0);
     if (!ok) return fail("decode");
-    return tts_runner_take_pcm(&buf, out);
+    if (!tts_runner_take_pcm(&buf, out)) return false;
+    commit_history();
+    return true;
 }
 
 tts_runner_session * tts_runner_load(const tts_runner_params & a, std::string * err) {
@@ -564,9 +617,10 @@ tts_runner_session * tts_runner_load(const tts_runner_params & a, std::string * 
         return fail(std::string("backbone: ") + codec_audio_lm_last_error(s->slots[0].alm));
     }
     llama_context_params cp = llama_context_default_params();
-    cp.n_ctx        = (uint32_t) req.n_ctx;
+    if (a.context_size > 0 && !caps.realtime_text) return fail("context-size override requires a realtime model");
+    cp.n_ctx        = (uint32_t) (a.context_size > 0 ? a.context_size : req.n_ctx);
     cp.n_batch      = cp.n_ctx;
-    cp.n_ubatch     = req.n_ubatch > 0 ? (uint32_t) req.n_ubatch : cp.n_ctx;
+    cp.n_ubatch     = req.n_ubatch > 0 ? (uint32_t) req.n_ubatch : std::min(cp.n_ctx, 4096u);
     cp.n_seq_max    = (uint32_t) std::max(1, req.n_seq_max);
     cp.embeddings   = req.embeddings;
     cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
@@ -604,7 +658,9 @@ tts_runner_info tts_runner_get_info(tts_runner_session * s, const std::string & 
         codec_audio_lm_caps caps{};
         codec_audio_lm_get_caps(alm, &caps);
         info.takes_instruct = caps.takes_instruct;
+        info.realtime_text = caps.realtime_text;
     });
+    if (s->slots[0].lctx) info.context_size = (int32_t) llama_n_ctx(s->slots[0].lctx);
     return info;
 }
 
@@ -618,8 +674,15 @@ static bool tts_runner_run_segments(tts_runner_session * s, tts_runner_slot * sl
     if (s->lmodel) sampling_from_model(s->lmodel, a.sampling_user_set, &ra.sampling, &ra.samplers);
     const uint32_t base_seed = ra.sampling.seed;
     std::vector<std::string> segments;
-    const int32_t n_seg = codec_audio_lm_tts_split(alm, a.text.c_str(), a.segment_bytes);
-    for (int32_t i = 0; i < n_seg; ++i) segments.push_back(codec_audio_lm_tts_segment(alm, i));
+    if (a.history || a.next_text) {
+        codec_audio_lm_caps caps{};
+        codec_audio_lm_get_caps(alm, &caps);
+        if (!caps.realtime_text) { out->error = "model does not support realtime sessions"; return false; }
+        segments.push_back(a.text);
+    } else {
+        const int32_t n_seg = codec_audio_lm_tts_split(alm, a.text.c_str(), a.segment_bytes);
+        for (int32_t i = 0; i < n_seg; ++i) segments.push_back(codec_audio_lm_tts_segment(alm, i));
+    }
     if (segments.empty()) {
         out->error = "empty text";
         return false;
@@ -647,6 +710,8 @@ static bool tts_runner_run_segments(tts_runner_session * s, tts_runner_slot * sl
         }
         out->n_frames   += r.n_frames;
         out->stop_reason = r.stop_reason;
+        out->context_rows = r.context_rows;
+        out->cache_reused = r.cache_reused;
         out->sample_rate = r.sample_rate;
         out->n_channels  = r.n_channels;
         if (so && so->used()) continue;   // streamed as it was generated

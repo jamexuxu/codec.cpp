@@ -113,7 +113,7 @@ protected:
             const float * lg = audio_lm_step_logits(alm_, &idx, &n);
             if (lg == nullptr) return fail_alm("step logits");
             logits_.assign(lg, lg + n);
-            if (cb_ == 0 && frames_ < mask_end_until_ && pi_.eos_code_c0 >= 0 && pi_.eos_code_c0 < n) {
+            if (cb_ == 0 && (frames_ < mask_end_until_ || waiting_for_text()) && pi_.eos_code_c0 >= 0 && pi_.eos_code_c0 < n) {
                 logits_[(size_t) pi_.eos_code_c0] = -INFINITY;   // not the end yet (min_frames)
             }
             *v = {CODEC_AUDIO_LM_SAMPLE_HEAD, false, true, false, -1, group_of(cb_), n};
@@ -134,6 +134,7 @@ protected:
     }
 
     std::vector<float> hidden_frame_, logits_;
+    virtual bool waiting_for_text() const { return false; }
     int32_t cb_ = 0;
     bool in_text_ = false;
     audio_lm_prompt_info pi_;
@@ -159,6 +160,7 @@ public:
         // and spliced into the <|im_start|>context turn. No speaker encoder.
         out->takes_ref_audio = true;
         out->takes_ref_text  = false;
+        out->realtime_text   = true;
     }
 
     // The voice prompt: encode the clip with the codec, then keep the codes
@@ -189,8 +191,8 @@ public:
         if (!vocab.valid()) return fail("this model needs the backbone vocabulary");
         audio_lm_prompt_info pi;
         if (!audio_lm_get_prompt_info(alm_, &pi)) return fail_alm("prompt info");
-        std::string prefix = pi.prompt_prefix;
-        const int32_t n_ref = ref_frame_count(req.voice, audio_lm_n_codebook(alm_));
+        std::string prefix = req.continuation ? "<|im_end|>\n<|im_start|>user\n" : pi.prompt_prefix;
+        const int32_t n_ref = req.continuation ? 0 : ref_frame_count(req.voice, audio_lm_n_codebook(alm_));
         if (n_ref > 0) {
             std::string ctx =
                 "<|im_start|>context\nThe assistant section should be synthesized using the following voice timbre:";
@@ -201,7 +203,8 @@ public:
             if (pos == std::string::npos) return fail("realtime prompt has no user turn");
             prefix.insert(pos, ctx);
         }
-        out->prompt = prefix + pi.prompt_suffix + alm_codec_marker("text") + req.text;
+        out->prompt = prefix + (req.user_text.empty() ? "" : alm_codec_marker("user")) +
+                      pi.prompt_suffix + alm_codec_marker("text") + req.text;
         alm_completion & d = out->desc;
         d.flow   = CODEC_AUDIO_LM_FLOW_CODEC_HEAD;
         d.n_embd = audio_lm_hidden_dim(alm_);
@@ -217,9 +220,22 @@ public:
 
     bool tts_build(const alm_tts_request & req, alm_prompt & prompt, const alm_vocab & vocab, alm_completion * out) override {
         if (!begin(req, vocab)) return false;
-        const std::vector<int32_t> ctx_toks = vocab.tokenize(prompt.text(), pi_.add_bos, pi_.parse_special);
+        std::vector<int32_t> ctx_toks = vocab.tokenize(prompt.text(), pi_.add_bos && !req.continuation, pi_.parse_special);
+        if (prompt.codec("user")) {
+            const auto user = vocab.tokenize(req.user_text, false, false);
+            ctx_toks.insert(ctx_toks.end(), user.begin(), user.end());
+            const auto suffix = vocab.tokenize(prompt.text(), false, pi_.parse_special);
+            ctx_toks.insert(ctx_toks.end(), suffix.begin(), suffix.end());
+        }
         if (!prompt.codec("text")) return fail("this model's prompt has <__codec:text__> before the text");
         text_ = vocab.tokenize(prompt.text(), false, false);
+        vocab_ = vocab;
+        next_text_ = req.next_text;
+        text_user_data_ = req.text_user_data;
+        text_ended_ = next_text_ == nullptr;
+        while (!text_ended_ && text_.size() < (size_t) pi_.prefill_text_len) {
+            if (!pull_text()) return false;
+        }
         if (ctx_toks.empty() || text_.empty()) return fail("empty context or text tokens");
         const int32_t prefill_n = std::min<int32_t>(pi_.prefill_text_len, (int32_t) text_.size());
         const std::vector<int32_t> pad((size_t) n_cb_, pi_.audio_pad_code);
@@ -228,7 +244,7 @@ public:
         // every other prompt row keeps the codec pad in its audio lanes.
         const int32_t * ref = nullptr;
         int32_t n_ref = 0;
-        if (req.voice != nullptr) {
+        if (req.voice != nullptr && !req.continuation) {
             enum codec_speaker_slot_type type = CODEC_SPEAKER_SLOT_F32;
             int64_t ne[4] = {0, 0, 0, 0};
             const void * data = nullptr;
@@ -272,7 +288,14 @@ public:
 protected:
     int32_t group_of(int32_t cb) const override { return cb; }
 
+    bool waiting_for_text() const override {
+        return next_text_ && (!text_ended_ || text_idx_ < (int32_t) text_.size());
+    }
+
     bool after_frame(const std::vector<int32_t> & codes, codec_audio_lm_verdict * v) override {
+        while (text_idx_ >= (int32_t) text_.size() && !text_ended_) {
+            if (!pull_text()) return false;
+        }
         const int32_t t = text_idx_ < (int32_t) text_.size() ? text_[(size_t) text_idx_] : pi_.text_pad_id;
         ++text_idx_;
         next_.assign((size_t) hidden_, 0.0f);
@@ -282,6 +305,17 @@ protected:
     }
 
 private:
+    bool pull_text() {
+        const char * fragment = nullptr;
+        const int rc = next_text_(text_user_data_, &fragment);
+        if (rc < 0) return fail("incremental text cancelled or timed out");
+        if (rc == 0) { text_ended_ = true; return true; }
+        if (!fragment || !*fragment) return fail("empty incremental text fragment");
+        const auto tokens = vocab_.tokenize(fragment, false, false);
+        text_.insert(text_.end(), tokens.begin(), tokens.end());
+        return true;
+    }
+
     // text_embd[text_token] + the codes' audio embedding.
     bool compose(int32_t text_token, const int32_t * codes, float * dst) {
         if (!table_->t.row(text_token, dst)) return fail("text embedding row " + std::to_string(text_token));
@@ -293,6 +327,10 @@ private:
 
     std::vector<int32_t> text_;
     int32_t text_idx_ = 0;
+    alm_vocab vocab_;
+    int (*next_text_)(void *, const char **) = nullptr;
+    void * text_user_data_ = nullptr;
+    bool text_ended_ = true;
 };
 
 class lfm2_family : public text_lane_family {

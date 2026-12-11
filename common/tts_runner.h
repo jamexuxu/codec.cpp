@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -77,6 +78,14 @@ struct tts_sampling_option {
 };
 const std::vector<tts_sampling_option> & tts_sampling_options();
 
+// Exact backbone rows of completed realtime turns. The runner can replay
+// them when another request has displaced the conversation's KV cache.
+// Callers serialize turns on a history and replace it to reset a session.
+struct tts_runner_history {
+    std::vector<float> rows;
+    int32_t n_rows = 0;
+};
+
 struct tts_runner_params {
     std::string codec_path;          // codec / codec_lm GGUF (required)
     std::vector<codec_model_kv_override> kv_overrides;  // codec GGUF metadata overrides
@@ -96,6 +105,10 @@ struct tts_runner_params {
     int32_t  n_parallel = 1;         // tts_runner_load: requests a session runs at once
     int32_t  max_frames = 0;         // 0 → per-model default
     int32_t  min_frames = -1;        // -1 → the model's own minimum
+    int32_t  context_size = 0;       // load-time override, 0 = model default
+    std::shared_ptr<tts_runner_history> history;
+    std::string user_text;
+    std::function<int(std::string &)> next_text; // 1 fragment, 0 end, -1 cancelled
 
     // llama.cpp sampling (common_params_sampling defaults).  Segment i of a
     // long text uses seed + i (a random seed stays random); the seed also
@@ -144,6 +157,8 @@ struct tts_runner_result {
 
     int32_t     n_frames = 0;        // audio frames generated
     std::string stop_reason;         // "eos_code_c0" / "stop_head" / …
+    int32_t context_rows = 0;
+    bool cache_reused = false;
 
     double load_ms    = 0.0;         // codec + backbone load, up to the first AR step (incl. speaker_ms)
     double speaker_ms = 0.0;         // decoder speaker from --ref-audio / --speaker-file / --voice
@@ -205,6 +220,8 @@ struct tts_runner_info {
     std::vector<std::string> voices;      // the speakers `voice` can name
     std::string              default_voice;
     bool                     takes_instruct = false;   // CosyVoice instruct mode
+    bool                     realtime_text = false;
+    int32_t                  context_size = 0;
     std::string              error;       // speaker file could not be listed
 };
 

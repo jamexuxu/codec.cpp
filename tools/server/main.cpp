@@ -47,6 +47,7 @@
 #include <fstream>
 #include <map>
 #include <random>
+#include <set>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -81,6 +82,7 @@ struct args {
     int32_t     n_parallel = 1;
     bool        use_gpu    = false;
     int32_t     max_frames = 0;
+    int32_t     context_size = 0;
     int32_t     segment_bytes   = 160;    // ~10 s of speech per segment
     int32_t     stream_chunk_ms = 1000;
     std::vector<codec_model_kv_override> kv_overrides;
@@ -95,7 +97,7 @@ void print_usage(const char * argv0) {
         "usage: %s --model CODEC.gguf [--backbone LLAMA.gguf] [--speaker-file SPK.gguf]\n"
         "          [--voice-dir DIR [--allow-voice-create] [--require-voice-consent]] [--default-voice NAME_OR_ID]\n"
         "          [--host 127.0.0.1] [--port 8080] [--api-key KEY] [--model-id NAME]\n"
-        "          [--gpu] [--n-threads N] [--parallel N (1)] [--max-frames N] [--override-kv KEY=TYPE:VALUE]\n"
+        "          [--gpu] [--n-threads N] [--parallel N (1)] [--max-frames N] [--context-size N] [--override-kv KEY=TYPE:VALUE]\n"
         "          [--segment-bytes N (160; 0 = whole input)] [--stream-chunk-ms N (1000; 0 = per segment)]\n"
         "          [llama.cpp sampling: --seed N --temp F --top-k N --top-p F --min-p F --repeat-last-n N\n"
         "           --repeat-penalty F --presence-penalty F --frequency-penalty F --dry-multiplier F\n"
@@ -132,6 +134,7 @@ bool parse_args(int argc, char ** argv, args * out) {
         else if (a == "--n-threads")    { if (!(v = need())) return false; out->n_threads = std::atoi(v); }
         else if (a == "--parallel" || a == "-np") { if (!(v = need())) return false; out->n_parallel = std::atoi(v); }
         else if (a == "--max-frames")   { if (!(v = need())) return false; out->max_frames = std::atoi(v); }
+        else if (a == "--context-size") { if (!(v = need())) return false; out->context_size = std::atoi(v); if (out->context_size < 4096 || out->context_size > 32768) return false; }
         else if (a == "--segment-bytes")   { if (!(v = need())) return false; out->segment_bytes = std::atoi(v); }
         else if (a == "--stream-chunk-ms") { if (!(v = need())) return false; out->stream_chunk_ms = std::atoi(v); }
         else if (a == "--gpu")          { out->use_gpu = true; }
@@ -270,11 +273,71 @@ std::string base64(const std::string & in) {
 
 
 // Encoded audio handed from a synthesis worker to the HTTP response.
+class incremental_text {
+public:
+    bool append(const std::string & delta, bool final) {
+        std::lock_guard<std::mutex> lock(m_);
+        size_t count = 0;
+        for (unsigned char c : delta) count += (c & 0xC0) != 0x80;
+        if (ended_ || cancelled_ || count + chars_ > k_max_input_chars || delta.find('\0') != std::string::npos) return false;
+        chars_ += count;
+        pending_ += delta;
+        ended_ = final;
+        cv_.notify_all();
+        return true;
+    }
+
+    int pull(std::string & fragment) {
+        std::unique_lock<std::mutex> lock(m_);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+        for (;;) {
+            if (cancelled_) return -1;
+            size_t cut = 0;
+            if (ended_) cut = pending_.size();
+            else {
+                // Preserve fragments across LLM token boundaries. Prefer
+                // sentence/clause endings, then whitespace for long chunks.
+                for (const auto & sep : {".", "!", "?", ",", ";", "\n", "。", "！", "？", "，", "；", "、"}) {
+                    const size_t pos = pending_.rfind(sep);
+                    if (pos != std::string::npos) cut = std::max(cut, pos + std::strlen(sep));
+                }
+                if (cut < 24 && pending_.size() < 160) cut = 0;
+                if (cut == 0 && pending_.size() >= 160) {
+                    const size_t space = pending_.find_last_of(" \t");
+                    cut = space == std::string::npos ? 160 : space + 1;
+                    while (cut < pending_.size() && ((unsigned char) pending_[cut] & 0xC0) == 0x80) ++cut;
+                }
+            }
+            if (cut) {
+                fragment = pending_.substr(0, cut);
+                pending_.erase(0, cut);
+                return 1;
+            }
+            if (ended_) return 0;
+            if (cv_.wait_until(lock, deadline) == std::cv_status::timeout) return -1;
+        }
+    }
+
+    void cancel() {
+        std::lock_guard<std::mutex> lock(m_);
+        cancelled_ = true;
+        cv_.notify_all();
+    }
+
+private:
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::string pending_;
+    size_t chars_ = 0;
+    bool ended_ = false, cancelled_ = false;
+};
+
 class speech_stream {
 public:
     enum class item { bytes, done, failed };
 
     std::thread worker;
+    std::shared_ptr<incremental_text> text;
 
     // Worker side.  put returns false once the client is gone.
     bool put(std::string bytes) {
@@ -312,6 +375,8 @@ public:
     void cancel() {
         std::lock_guard<std::mutex> lock(m_);
         cancelled_ = true;
+        queue_.clear();
+        if (text) text->cancel();
     }
     bool cancelled() {
         std::lock_guard<std::mutex> lock(m_);
@@ -330,6 +395,17 @@ private:
     bool                    ok_        = false;
     bool                    cancelled_ = false;
     std::string             error_;
+};
+
+struct voice_session {
+    std::string voice;
+    std::shared_ptr<codec_speaker> speaker;
+    std::shared_ptr<codec_common::tts_runner_history> history = std::make_shared<codec_common::tts_runner_history>();
+    std::shared_ptr<speech_stream> active;
+    std::string active_turn;
+    std::set<std::string> completed;
+    bool cache_reused = false;
+    std::chrono::steady_clock::time_point touched = std::chrono::steady_clock::now();
 };
 
 }  // namespace
@@ -361,6 +437,7 @@ int main(int argc, char ** argv) {
     lp.n_parallel    = a.n_parallel;
     lp.use_gpu       = a.use_gpu;
     lp.max_frames    = a.max_frames;
+    lp.context_size  = a.context_size;
     lp.segment_bytes   = a.segment_bytes;
     lp.stream_chunk_ms = a.stream_chunk_ms;
     lp.sampling          = a.sampling;
@@ -400,6 +477,18 @@ int main(int argc, char ** argv) {
     }
 
     httplib::Server svr;
+    // Incremental clients need a second HTTP connection to submit text while
+    // receiving audio. Keep enough handlers for the bounded session registry.
+    if (info.realtime_text) svr.new_task_queue = [] { return new httplib::ThreadPool(24); };
+    std::mutex sessions_mutex;
+    std::map<std::string, std::shared_ptr<voice_session>> sessions;
+    auto prune_sessions = [&] {
+        const auto cutoff = std::chrono::steady_clock::now() - std::chrono::minutes(15);
+        for (auto it = sessions.begin(); it != sessions.end();) {
+            if (!it->second->active && it->second->touched < cutoff) it = sessions.erase(it);
+            else ++it;
+        }
+    };
     svr.set_pre_routing_handler([&](const httplib::Request & req, httplib::Response & res) {
         if (a.api_key.empty() || req.path == "/health") return httplib::Server::HandlerResponse::Unhandled;
         if (req.get_header_value("Authorization") != "Bearer " + a.api_key) {
@@ -416,6 +505,95 @@ int main(int argc, char ** argv) {
     svr.Get("/v1/models", [&](const httplib::Request &, httplib::Response & res) {
         const json m = { { "id", a.model_id }, { "object", "model" }, { "created", 0 }, { "owned_by", "codec.cpp" } };
         res.set_content(json{ { "object", "list" }, { "data", json::array({ m }) } }.dump(), "application/json");
+    });
+
+    svr.Get("/v1/audio/capabilities", [&](const httplib::Request &, httplib::Response & res) {
+        res.set_content(json{{"sessions", info.realtime_text}, {"incremental_text", info.realtime_text},
+                             {"context_size", info.context_size}}.dump(), "application/json");
+    });
+    svr.Post("/v1/audio/sessions", [&](const httplib::Request & req, httplib::Response & res) {
+        if (!info.realtime_text) { send_error(res, 400, "model does not support voice sessions"); return; }
+        const auto body = json::parse(req.body, nullptr, false);
+        if (!body.is_object()) { send_error(res, 400, "request body must be an object"); return; }
+        auto conv = std::make_shared<voice_session>();
+        std::string voice = a.default_voice;
+        bool custom_only = false;
+        if (body.contains("voice") && !body["voice"].is_null()) {
+            const auto & v = body["voice"];
+            if (v.is_string()) voice = v.get<std::string>();
+            else if (v.is_object() && v.contains("id") && v["id"].is_string()) { voice = v["id"].get<std::string>(); custom_only = true; }
+            else { send_error(res, 400, "invalid voice"); return; }
+        }
+        if (!voice.empty()) {
+            std::lock_guard<std::mutex> lock(voices_mutex);
+            conv->speaker = custom.find(voice);
+            if (!conv->speaker && (custom_only || std::find(info.voices.begin(), info.voices.end(), voice) == info.voices.end())) {
+                send_error(res, 400, "unknown voice"); return;
+            }
+        }
+        conv->voice = conv->speaker ? "" : voice;
+        const auto id = "tts_" + new_voice_id().substr(6);
+        std::lock_guard<std::mutex> lock(sessions_mutex);
+        prune_sessions();
+        if (sessions.size() >= 8) { send_error(res, 429, "voice session limit reached"); return; }
+        sessions.emplace(id, conv);
+        res.set_content(json{{"id", id}, {"object", "audio.session"}, {"context_size", info.context_size}}.dump(), "application/json");
+    });
+    const std::string session_route = R"(/v1/audio/sessions/([^/]+))";
+    svr.Get(session_route, [&](const httplib::Request & req, httplib::Response & res) {
+        std::lock_guard<std::mutex> lock(sessions_mutex);
+        prune_sessions();
+        const auto it = sessions.find(req.matches[1].str());
+        if (it == sessions.end()) { send_error(res, 404, "voice session not found"); return; }
+        const auto & conv = *it->second;
+        res.set_content(json{{"id", it->first}, {"object", "audio.session"}, {"active", bool(conv.active)},
+                             {"turns", conv.completed.size()}, {"cache_reused", conv.cache_reused},
+                             {"context_rows", conv.active ? json(nullptr) : json(conv.history->n_rows)}}.dump(), "application/json");
+    });
+    svr.Post(session_route + "/text", [&](const httplib::Request & req, httplib::Response & res) {
+        const auto body = json::parse(req.body, nullptr, false);
+        if (!body.is_object() || !body.contains("turn_id") || !body["turn_id"].is_string() ||
+            (body.contains("delta") && !body["delta"].is_string()) || (body.contains("done") && !body["done"].is_boolean())) {
+            send_error(res, 400, "turn_id, optional delta and done are required"); return;
+        }
+        std::lock_guard<std::mutex> lock(sessions_mutex);
+        const auto it = sessions.find(req.matches[1].str());
+        if (it == sessions.end()) { send_error(res, 404, "voice session not found"); return; }
+        const auto & conv = *it->second;
+        if (!conv.active || conv.active_turn != body["turn_id"].get<std::string>() || !conv.active->text) {
+            send_error(res, 409, "no matching incremental turn"); return;
+        }
+        if (!conv.active->text->append(body.value("delta", std::string{}), body.value("done", false))) {
+            send_error(res, 400, "text closed or input limit exceeded"); return;
+        }
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+    svr.Post(session_route + "/cancel", [&](const httplib::Request & req, httplib::Response & res) {
+        std::lock_guard<std::mutex> lock(sessions_mutex);
+        const auto it = sessions.find(req.matches[1].str());
+        if (it == sessions.end()) { send_error(res, 404, "voice session not found"); return; }
+        if (it->second->active) it->second->active->cancel();
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+    svr.Post(session_route + "/reset", [&](const httplib::Request & req, httplib::Response & res) {
+        std::lock_guard<std::mutex> lock(sessions_mutex);
+        const auto it = sessions.find(req.matches[1].str());
+        if (it == sessions.end()) { send_error(res, 404, "voice session not found"); return; }
+        auto & conv = *it->second;
+        if (conv.active) { send_error(res, 409, "voice session has an active turn"); return; }
+        conv.history = std::make_shared<codec_common::tts_runner_history>();
+        conv.completed.clear();
+        conv.cache_reused = false;
+        conv.touched = std::chrono::steady_clock::now();
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+    svr.Delete(session_route, [&](const httplib::Request & req, httplib::Response & res) {
+        std::lock_guard<std::mutex> lock(sessions_mutex);
+        const auto it = sessions.find(req.matches[1].str());
+        if (it == sessions.end()) { send_error(res, 404, "voice session not found"); return; }
+        if (it->second->active) { send_error(res, 409, "voice session has an active turn"); return; }
+        sessions.erase(it);
+        res.set_content(R"({"deleted":true})", "application/json");
     });
 
     svr.Get("/v1/audio/voices", [&](const httplib::Request &, httplib::Response & res) {
@@ -626,9 +804,36 @@ int main(int argc, char ** argv) {
         res.set_content(json{{"id", id}, {"object", "audio.voice.deleted"}, {"deleted", true}}.dump(), "application/json");
     });
 
-    svr.Post("/v1/audio/speech", [&](const httplib::Request & req, httplib::Response & res) {
+    auto speech_handler = [&](const httplib::Request & req, httplib::Response & res) {
         json body = json::parse(req.body, nullptr, /*allow_exceptions=*/false);
         if (!body.is_object()) { send_error(res, 400, "request body is not a JSON object"); return; }
+        std::shared_ptr<voice_session> conv;
+        std::string session_id, turn_id, user_text;
+        bool incremental = false;
+        if (req.matches.size() > 1) {
+            session_id = req.matches[1].str();
+            std::lock_guard<std::mutex> lock(sessions_mutex);
+            prune_sessions();
+            const auto it = sessions.find(session_id);
+            if (it == sessions.end()) { send_error(res, 404, "voice session not found"); return; }
+            conv = it->second;
+            if (conv->active) { send_error(res, 409, "voice session has an active turn"); return; }
+            if (body.contains("voice")) { send_error(res, 400, "voice is bound to the session"); return; }
+            if ((body.contains("incremental") && !body["incremental"].is_boolean()) ||
+                (body.contains("turn_id") && !body["turn_id"].is_string()) ||
+                (body.contains("user_text") && !body["user_text"].is_string())) {
+                send_error(res, 400, "invalid incremental, turn_id or user_text"); return;
+            }
+            incremental = body.value("incremental", false);
+            turn_id = body.value("turn_id", std::string{});
+            user_text = body.value("user_text", std::string{});
+            if ((incremental && turn_id.empty()) || turn_id.size() > 128 || user_text.size() > 4 * k_max_input_chars || user_text.find('\0') != std::string::npos) {
+                send_error(res, 400, "invalid turn_id or user_text"); return;
+            }
+            if (turn_id.empty()) turn_id = new_voice_id();
+        } else if (body.contains("incremental") || body.contains("user_text")) {
+            send_error(res, 400, "realtime input requires a voice session"); return;
+        }
         auto str_field = [&](const char * key, std::string * out) -> bool {
             if (!body.contains(key) || body[key].is_null()) return true;
             if (!body[key].is_string()) { send_error(res, 400, std::string("'") + key + "' must be a string", "invalid_request_error", key); return false; }
@@ -637,6 +842,7 @@ int main(int argc, char ** argv) {
         };
         std::string model, input, voice, instructions, format, stream_format;
         std::shared_ptr<codec_speaker> custom_spk;
+        if (conv) custom_spk = conv->speaker;
         if (body.contains("voice") && body["voice"].is_object()) {
             // A custom voice: {"id": "voice_..."}.
             const json & vid = body["voice"]["id"];
@@ -655,7 +861,7 @@ int main(int argc, char ** argv) {
             !str_field("stream_format", &stream_format)) {
             return;
         }
-        if (input.empty()) { send_error(res, 400, "'input' is required", "invalid_request_error", "input"); return; }
+        if (input.empty() && !incremental) { send_error(res, 400, "'input' is required", "invalid_request_error", "input"); return; }
         size_t n_chars = 0;   // UTF-8 code points
         for (unsigned char c : input) n_chars += (c & 0xC0) != 0x80;
         if (n_chars > k_max_input_chars) {
@@ -716,7 +922,8 @@ int main(int argc, char ** argv) {
             send_error(res, 400, "this model takes no 'instructions'", "invalid_request_error", "instructions");
             return;
         }
-        if (voice.empty() && !custom_spk) voice = a.default_voice;
+        if (conv) voice = conv->voice;
+        else if (voice.empty() && !custom_spk) voice = a.default_voice;
         if (!voice.empty() && custom_spk == nullptr) {
             std::lock_guard<std::mutex> lock(voices_mutex);
             custom_spk = custom.find(voice);   // a custom voice's id given as a string
@@ -761,7 +968,29 @@ int main(int argc, char ** argv) {
         // the response, so a run that fails before any audio still gets an
         // error status, not a truncated 200.
         auto st = std::make_shared<speech_stream>();
-        st->worker = std::thread([&, st, rp, custom_spk, enc = std::move(enc), tempo = std::move(tempo), format, n_chars, sse]() mutable {
+        if (incremental) {
+            st->text = std::make_shared<incremental_text>();
+            if (!st->text->append(input, false)) { send_error(res, 400, "invalid initial input"); return; }
+            rp.text.clear();
+            rp.next_text = [text = st->text](std::string & fragment) { return text->pull(fragment); };
+        }
+        if (conv) {
+            std::lock_guard<std::mutex> lock(sessions_mutex);
+            const auto it = sessions.find(session_id);
+            if (it == sessions.end() || it->second != conv || conv->active || conv->completed.count(turn_id)) {
+                send_error(res, 409, "voice session or turn no longer available"); return;
+            }
+            rp.history = conv->history;
+            rp.user_text = user_text;
+            // A continuous turn must not split into independent prompts.
+            rp.stream_chunk_ms = a.stream_chunk_ms > 0 ? a.stream_chunk_ms : 500;
+            conv->active = st;
+            conv->active_turn = turn_id;
+            res.set_header("X-TTS-Turn-Id", turn_id);
+        }
+        st->worker = std::thread([&, st, rp, custom_spk, conv, turn_id, enc = std::move(enc), tempo = std::move(tempo), format, n_chars, sse]() mutable {
+            const int32_t prior_rows = rp.history ? rp.history->n_rows : 0;
+            const size_t prior_size = rp.history ? rp.history->rows.size() : 0;
             std::unique_ptr<codec_util_resampler> rs;
             size_t n_out = 0;
             std::string err;
@@ -797,6 +1026,26 @@ int main(int argc, char ** argv) {
             }
             std::string tail;
             ok = ok && enc->finish(&tail, &err) && st->put(std::move(tail));
+            if (conv) {
+                std::lock_guard<std::mutex> lock(sessions_mutex);
+                ok = ok && !st->cancelled();
+                if (ok) {
+                    conv->completed.insert(turn_id);
+                    conv->cache_reused = r.cache_reused;
+                    std::fprintf(stderr, "voice session turn: %d context rows, KV cache %s\n", r.context_rows, r.cache_reused ? "reused" : "prefilled");
+                } else if (rp.history->n_rows != prior_rows) {
+                    // Encoding or cancellation failed after the runner committed.
+                    // Replace the history to invalidate any cached partial turn.
+                    auto previous = std::make_shared<codec_common::tts_runner_history>();
+                    previous->rows.assign(rp.history->rows.begin(), rp.history->rows.begin() + prior_size);
+                    previous->n_rows = prior_rows;
+                    conv->history = std::move(previous);
+                }
+                if (st->text) st->text->cancel();
+                conv->active.reset();
+                conv->active_turn.clear();
+                conv->touched = std::chrono::steady_clock::now();
+            }
             if (ok) {
                 std::fprintf(stderr, "speech: %zu chars -> %.2fs %s%s (%d frames, stop=%s, %.0f ms)\n",
                              n_chars, (double) n_out / k_out_sample_rate, format.c_str(), sse ? " sse" : "",
@@ -807,7 +1056,7 @@ int main(int argc, char ** argv) {
             st->finish(ok, err);
         });
 
-        if (!st->wait_first()) {
+        if (!incremental && !st->wait_first()) {
             st->worker.join();
             send_error(res, 500, st->error(), "server_error");
             return;
@@ -845,7 +1094,9 @@ int main(int argc, char ** argv) {
                 st->cancel();
                 if (st->worker.joinable()) st->worker.join();
             });
-    });
+    };
+    svr.Post("/v1/audio/speech", speech_handler);
+    svr.Post(session_route + "/speech", speech_handler);
 
     std::fprintf(stderr, "tts-server: %s on http://%s:%d (%zu voices, %d parallel)\n",
                  a.model_id.c_str(), a.host.c_str(), a.port, info.voices.size(), std::max(1, a.n_parallel));

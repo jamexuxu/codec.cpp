@@ -162,6 +162,59 @@ How it differs from OpenAI's API:
 - Every response is 24 kHz mono, matching OpenAI's formats (`pcm` is raw
   16-bit little-endian).
 
+#### Realtime voice sessions and incremental text (MOSS-TTS-Realtime)
+
+The ordinary `/v1/audio/speech` remains stateless. For live conversations,
+`GET /v1/audio/capabilities` reports `sessions`, `incremental_text` and
+`context_size`. These are codec.cpp extensions, separate from OpenAI's API.
+
+Create one session per conversation with `POST /v1/audio/sessions` and a JSON
+body such as `{"voice":"yj"}` (or the custom voice ID/object). The returned
+`id` is bound to that voice until deletion. Submit complete replies using
+`POST /v1/audio/sessions/{id}/speech` with the usual speech options (except
+`voice`), plus `user_text` and an optional unique `turn_id`:
+
+```json
+{"turn_id":"1","user_text":"How are you?","input":"I'm doing well, thanks!","response_format":"mp3"}
+```
+
+For incremental replies, open the same endpoint with
+`{"turn_id":"2","user_text":"Tell me more.","incremental":true,"response_format":"pcm","stream_format":"sse"}`.
+On a separate HTTP connection, send ordered JSON requests to
+`POST /v1/audio/sessions/{id}/text`:
+
+```json
+{"turn_id":"2","delta":"Here is the first part of the answer. "}
+{"turn_id":"2","delta":"And here is the rest.","done":true}
+```
+
+Each line is a separate request. `done:true` (with or without a final delta)
+ends input. The audio response can start before `done`; SSE carries
+`speech.audio.delta` and `speech.audio.done` or an `error` event. Wait for
+the turn to become active (`GET /v1/audio/sessions/{id}`) before sending
+text if the speech connection has not yet returned headers. A turn ID must
+be unique within a session; clients should send deltas in order and must
+not blindly retry an append after an ambiguous network failure.
+
+`GET /v1/audio/sessions/{id}` reports active state, completed turns and
+context rows. `cache_reused` describes the last successful turn. Cancel an
+active turn using `POST .../{id}/cancel`, wait for it to finish, then retry
+or use `POST .../{id}/reset` to clear history. `DELETE .../{id}` frees an
+idle session. Reset/delete and concurrent speech requests return 409 while
+a turn is active. Sessions are in memory (up to eight, idle expiry after
+15 minutes, checked on access/creation); waiting for text times out after
+45 seconds. They do not survive a server restart.
+
+The runner preserves the actual assistant text/audio embedding rows; if
+the same backbone slot is available it reuses the KV cache, otherwise it
+replays the committed rows. MOSS's text-only user turn is supported; this
+extension does not accept user recordings. `--context-size 4096..32768`
+sets the load-time context budget (default 4096); the per-turn audio limit
+is `--max-frames` (default 512 for MOSS). A turn that exceeds the budget
+fails instead of silently committing truncated history. Use a new session
+for a different voice or reset once the context fills. Historical message
+replays should use the ordinary stateless speech endpoint.
+
 `--parallel N` (llama-server's `-np`, default 1) serves N requests at once.
 The model files load once; each of the N slots gets its own codec and
 backbone contexts, so memory grows by those contexts (the backbone's KV

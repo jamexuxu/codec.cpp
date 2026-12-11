@@ -82,6 +82,10 @@ struct alm_tts_request {
     float   lm_guidance = -1.0f;     // < 0 = the model's (likewise below)
     float   flow_guidance = -1.0f;
     int32_t flow_steps = -1;
+    std::string user_text;
+    bool continuation = false;
+    int (*next_text)(void *, const char **) = nullptr;
+    void * text_user_data = nullptr;
 
 };
 

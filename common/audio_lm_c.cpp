@@ -291,6 +291,15 @@ static bool alm_request(struct codec_audio_lm * ctx, const struct codec_audio_lm
     r->flow_guidance = req->flow_guidance;
     r->flow_steps = req->flow_steps;
     r->max_frames = req->max_frames;
+    if (req->user_text) r->user_text = req->user_text;
+    r->continuation = req->continuation;
+    r->next_text = req->next_text;
+    r->text_user_data = req->text_user_data;
+    if (req->user_text || req->continuation || req->next_text) {
+        codec_audio_lm_caps caps{};
+        ctx->family->caps(&caps);
+        if (!caps.realtime_text) return ctx->fail("model does not support realtime text input");
+    }
     return true;
 }
 

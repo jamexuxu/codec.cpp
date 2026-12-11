@@ -263,6 +263,7 @@ class codec_audio_lm_caps(Structure):
         ("needs_voice", c_bool),
         ("sample_rate", c_int32),
         ("segment_bytes", c_int32),
+        ("realtime_text", c_bool),
     ]
 
 
@@ -309,6 +310,10 @@ class codec_audio_lm_tts_request(Structure):
         ("lm_guidance", c_float),
         ("flow_guidance", c_float),
         ("flow_steps", c_int32),
+        ("user_text", c_char_p),
+        ("continuation", c_bool),
+        ("next_text", ctypes.CFUNCTYPE(c_int, c_void_p, POINTER(c_char_p))),
+        ("text_user_data", c_void_p),
     ]
 
 
